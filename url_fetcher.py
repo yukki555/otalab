@@ -36,6 +36,7 @@ class FetchedAudio:
     source_type: str
     content_type: str
     temp_dir: Path
+    meta_artist: str = ""
 
 
 class UrlFetchError(Exception):
@@ -246,7 +247,8 @@ def _webpage(url, directory, limit, allow_private):
     if path.stat().st_size > limit:
         raise _too_large(limit)
     return FetchedAudio(path, str(info.get("title") or "网页音频"), url, "yt-dlp",
-                        mimetypes.guess_type(path.name)[0] or "application/octet-stream", directory)
+                        mimetypes.guess_type(path.name)[0] or "application/octet-stream", directory,
+                        meta_artist=str(info.get("artist") or info.get("creator") or "").strip())
 
 
 def _download(url, directory, limit, timeout, allow_private):

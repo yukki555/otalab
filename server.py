@@ -8,6 +8,7 @@ from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import mimetypes
 from pathlib import Path
 import re
@@ -15,10 +16,11 @@ import secrets
 import shutil
 import tempfile
 import threading
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 import webbrowser
 
 from bpm_engine import analyze_audio_file, AudioAnalysisError, check_beat_this, check_ffmpeg
+from library import LibraryStore
 from url_fetcher import (FetchedAudio, fetch_audio_from_url, find_yt_dlp,
                          MAX_BYTES, ROOT, UrlFetchError)
 
@@ -65,6 +67,7 @@ class AudioCache:
 
 
 CACHE = AudioCache()
+LIBRARY = LibraryStore()
 atexit.register(CACHE.clear)
 
 
@@ -79,7 +82,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(length))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; img-src 'self' data:; media-src 'self' https: http:; "
+                         "frame-src https://player.bilibili.com https://www.youtube-nocookie.com "
+                         "https://www.youtube.com; object-src 'none'; frame-ancestors 'none'")
         for key, value in headers.items():
             self.send_header(key, value)
         self.end_headers()
@@ -96,23 +102,91 @@ class Handler(BaseHTTPRequestHandler):
             if (not re.fullmatch(r"(127\.0\.0\.1|localhost)(:\d+)?", host)
                     or (origin and origin != "http://" + host)):
                 raise UrlFetchError("仅允许本地页面访问。", 403)
-            path = unquote(urlsplit(self.path).path)
-            if self.command == "GET":
+            request = urlsplit(self.path)
+            path = unquote(request.path)
+            if path.startswith(("/api/library", "/api/aliases")):
+                self._library(path, parse_qs(request.query))
+            elif self.command == "GET":
                 self._get(path)
-            else:
+            elif self.command == "POST":
                 self._post(path)
+            else:
+                raise UrlFetchError("未找到接口。", 404)
         except (BrokenPipeError, ConnectionResetError):
             pass
         except UrlFetchError as exc:
             self._json({"error": str(exc)}, exc.status_code)
         except AudioAnalysisError as exc:
             self._json({"error": str(exc)}, 422)
-        except (ValueError, UnicodeError):
+        except (ValueError, OverflowError):
             self._json({"error": "请求格式错误，请检查输入。"}, 400)
         except Exception:
             self._json({"error": "处理失败，请稍后重试。"}, 500)
 
-    do_GET = do_POST = _serve
+    do_GET = do_POST = do_PATCH = do_DELETE = _serve
+
+    def _library_body(self, *allowed):
+        data = json.loads(self._body(1024 * 1024))
+        if not isinstance(data, dict) or data.keys() - set(allowed) or None in data.values():
+            raise UrlFetchError("曲库请求格式错误。")
+        return data
+
+    def _library(self, path, query):
+        method = self.command
+        if method == "GET" and path == "/api/library":
+            filters = {key: query[key][-1] for key in ("artist", "tag", "q", "sort") if key in query}
+            for key in ("bpm_min", "bpm_max"):
+                if key in query:
+                    value = float(query[key][-1])
+                    if not math.isfinite(value):
+                        raise ValueError
+                    filters[key] = value
+            return self._json({"items": LIBRARY.list_tracks(**filters), "facets": LIBRARY.list_facets(),
+                               "aliases": LIBRARY.list_aliases()})
+        if method == "GET" and path == "/api/library/export":
+            fmt = query.get("format", ["csv"])[-1]
+            if fmt not in ("csv", "json"):
+                raise UrlFetchError("请选择 CSV 或 JSON 格式。")
+            payload = (LIBRARY.export_csv() if fmt == "csv" else LIBRARY.export_json()).encode()
+            mime = "text/csv" if fmt == "csv" else "application/json"
+            self._headers(200, mime + "; charset=utf-8", len(payload),
+                          **{"Content-Disposition": f'attachment; filename="tempopulse-library.{fmt}"'})
+            return self.wfile.write(payload)
+        record = re.fullmatch(r"/api/library/([0-9]+)", path)
+        if record and method in ("PATCH", "DELETE"):
+            track_id = int(record[1])
+            if method == "DELETE":
+                deleted = LIBRARY.delete_tracks([track_id])
+                if not deleted:
+                    raise UrlFetchError("曲目不存在。", 404)
+                return self._json({"deleted": deleted, "facets": LIBRARY.list_facets()})
+            fields = self._library_body("bpm", "artist", "tags", "title")
+            try:
+                item = LIBRARY.update_track(track_id, **fields)
+            except KeyError:
+                raise UrlFetchError("曲目不存在。", 404)
+            return self._json({"item": item, "facets": LIBRARY.list_facets()})
+        if method == "POST" and path == "/api/library/batch":
+            data = self._library_body("ids", "action", "artist", "add_tags", "remove_tags")
+            ids, action = data.pop("ids", None), data.pop("action", None)
+            if action == "delete":
+                affected = LIBRARY.delete_tracks(ids)
+            elif action == "update":
+                affected = LIBRARY.batch_update(ids, **data)
+            else:
+                raise UrlFetchError("未知批量操作。")
+            return self._json({"affected": affected, "facets": LIBRARY.list_facets()})
+        if path == "/api/aliases" and method in ("GET", "POST"):
+            if method == "POST":
+                data = self._library_body("alias", "canonical_artist")
+                LIBRARY.upsert_alias(data.get("alias"), data.get("canonical_artist"))
+            return self._json({"aliases": LIBRARY.list_aliases()})
+        if method == "DELETE" and path.startswith("/api/aliases/"):
+            LIBRARY.delete_alias(path.removeprefix("/api/aliases/"))
+            return self._json({"aliases": LIBRARY.list_aliases()})
+        if method == "POST" and path == "/api/aliases/reapply":
+            return self._json({"updated": LIBRARY.reapply_rules()})
+        raise UrlFetchError("未找到接口。", 404)
 
     def _get(self, path):
         if path == "/api/health":
@@ -217,12 +291,16 @@ class Handler(BaseHTTPRequestHandler):
             raise UrlFetchError("未找到接口。", 404)
         try:
             result = asdict(analyze_audio_file(audio.file_path))
+            saved = LIBRARY.upsert_from_analysis(result, title=audio.title, source_url=audio.source_url,
+                                                 source_type=audio.source_type, meta_artist=audio.meta_artist)
             token = CACHE.add(audio)
         except BaseException:
             shutil.rmtree(audio.temp_dir, ignore_errors=True)
             raise
         result.update(title=audio.title, source_type=audio.source_type,
-                      source_url=audio.source_url, audio_url="/api/audio/" + token)
+                      source_url=audio.source_url, audio_url="/api/audio/" + token,
+                      record_id=saved["id"], canonical_url=saved["canonical_url"],
+                      artist=saved["artist"], tags=saved["tags"])
         self._json(result)
 
 

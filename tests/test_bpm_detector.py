@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
@@ -17,6 +18,7 @@ import numpy as np
 import pytest
 
 import bpm_engine
+from library import LibraryStore, LocalRuleEnricher, bpm_band_tag, canonicalize_url, detect_platform
 from bpm_engine import AudioAnalysisError, _summarize_neural_beats, analyze_audio_file
 import server
 import url_fetcher as fetcher
@@ -354,28 +356,30 @@ def test_webpage(url, monkeypatch):
         assert args[-2:] == ["--", url + "/page"]
         assert "--no-playlist" in args and kwargs["timeout"] == 60
         Path(args[args.index("-o") + 1].replace("%(ext)s", "wav")).write_bytes(AUDIO)
-        return subprocess.CompletedProcess(args, 0, '{"title":"测试音频"}')
+        return subprocess.CompletedProcess(args, 0, '{"title":"测试音频","creator":"  歌手 "}')
 
     monkeypatch.setattr(fetcher, "find_yt_dlp", lambda: "yt-dlp")
     monkeypatch.setattr(fetcher, "_media_proxy", lambda _: nullcontext("socks5h://127.0.0.1:1234"))
     monkeypatch.setattr(subprocess, "run", fake_run)
     audio = fetcher.fetch_audio_from_url(url + "/page", allow_private_for_tests=True)
     assert audio.title == "测试音频" and audio.source_type == "yt-dlp"
+    assert audio.meta_artist == "歌手"
     assert audio.file_path.read_bytes() == AUDIO
 
 
 @pytest.fixture
 def api(serve, folder, monkeypatch):
+    monkeypatch.setattr(server, "LIBRARY", LibraryStore(folder / "data/library.db"))
     monkeypatch.setattr(server, "analyze_audio_file", lambda path: analyze_audio_file(path, backend="dsp"))
     port = serve(server.Handler)
     cache = server.AudioCache()
     monkeypatch.setattr(server, "CACHE", cache)
     monkeypatch.setattr(server, "ROOT", folder)
 
-    def call(path, body=None, headers=None):
+    def call(path, body=None, headers=None, method=None):
         with_connection = HTTPConnection("127.0.0.1", port, timeout=15)
         try:
-            with_connection.request("GET" if body is None else "POST", path, body, headers or {})
+            with_connection.request(method or ("GET" if body is None else "POST"), path, body, headers or {})
             response = with_connection.getresponse()
             data = response.read()
             if response.getheader("Content-Type").startswith("application/json"):
@@ -389,7 +393,10 @@ def api(serve, folder, monkeypatch):
 
 
 def test_http_endpoints(api):
-    status, body, _ = api("/")
+    status, body, headers = api("/")
+    csp = headers["Content-Security-Policy"]
+    assert "media-src 'self' https: http:" in csp
+    assert "frame-src https://player.bilibili.com https://www.youtube-nocookie.com https://www.youtube.com;" in csp
     assert status == 200 and b'url-input' in body
     assert api("/static/style.css")[0] == 200
     assert api("/static/%2e%2e/server.py")[0] == 404
@@ -400,6 +407,8 @@ def test_http_endpoints(api):
     assert status == 200 and result["source_type"] == "upload" and result["title"] == "测试.wav"
     assert result["engine"] == "dsp" and result["beats"] == result["downbeats"] == []
     assert abs(result["bpm"] - 128) < 1
+    assert result["canonical_url"] is None and result["artist"] == "未分类" and "本地" in result["tags"]
+    assert api("/api/library")[1]["items"][0]["id"] == result["record_id"]
     path = result["audio_url"]
     status, data, headers = api(path)
     assert status == 200 and data == AUDIO and headers["Accept-Ranges"] == "bytes"
@@ -414,6 +423,7 @@ def test_http_endpoints(api):
     assert api("/api/analyze-url", b"bad-json")[0] == 400
     assert api("/api/analyze-upload", b"bad-audio")[0] == 422
     assert api("/api/analyze-upload", b"x", {"Content-Length": str(fetcher.MAX_BYTES + 1)})[0] == 413
+    assert api("/api/library")[1]["facets"]["total"] == 1
 
 
 def test_multipart(api):
@@ -458,3 +468,115 @@ def test_cleanup_stale_temp_dirs(folder):
     assert not (folder / "bpm_url_old").exists()
     assert not (folder / "bpm_upload_old").exists()
     assert keep_dir.exists()
+
+
+BV_URL = "https://www.bilibili.com/video/BV1hFhVzUEmK/"
+
+
+def test_canonical_urls_and_platforms():
+    assert canonicalize_url("  ") == ""
+    assert canonicalize_url(BV_URL + "?p=1&vd_source=z") == BV_URL
+    assert canonicalize_url(BV_URL + "?p=-2") == BV_URL
+    assert canonicalize_url("https://m.bilibili.com/video/BV1hFhVzUEmK?p=2&trackid=x#t") == BV_URL + "?p=2"
+    for path in ("youtu.be/A-b_c", "youtube.com/watch?v=A-b_c", "www.youtube.com/shorts/A-b_c"):
+        assert canonicalize_url("https://" + path) == "https://www.youtube.com/watch?v=A-b_c"
+        assert detect_platform("https://" + path, "direct") == "YouTube"
+    assert canonicalize_url("https://x.org/s?z=3&si=x&UTM_id=1&feature=y&a=2#f") == "https://x.org/s?a=2&z=3"
+    assert detect_platform("https://b23.tv/abc", "direct") == "B站"
+    assert detect_platform("https://m.soundcloud.com/abc", "direct") == "SoundCloud"
+    assert detect_platform("https://notyoutube.com/?bilibili.com", "yt-dlp") == "网页"
+    assert [bpm_band_tag(n) for n in (99.99, 100, 130, 160)] == [
+        "<100 慢速", "100-130 中速", "130-160 轻快", "160+ 疾走"]
+
+
+def test_local_rules():
+    def enrich(title, **kwargs):
+        return LocalRuleEnricher().enrich(title=title, url=BV_URL, source_type="yt-dlp", bpm=165, **kwargs)
+
+    assert enrich("【TIF 2024】 【=LOVE 8周年】 最强金曲") == ("=LOVE", ["Live", "B站", "160+ 疾走"])
+    assert enrich("[4K 60FPS] YOASOBI「アイドル」 Official Music Video")[0] == "YOASOBI"
+    assert enrich("周杰伦 - 晴天 (Live版)")[0] == "周杰伦"
+    assert enrich("2024-03-02 - 节目", meta_artist="Group", aliases={"GROUP": "A"})[0] == "A"
+    assert enrich("【其他】 group A - song", aliases={"Group": "B", "Group A": "C"})[0] == "C"
+    assert enrich("【其他】 group - song", aliases={"Group": "B", "B": "C"})[0] == "B"
+    assert enrich("another", aliases={"other": "B"})[0] == "未分类"
+    assert enrich("Live LIVE MV PV COVER 伴奏 Remix dj unplugged")[1] == [
+        "Live", "MV", "翻唱", "伴奏", "Remix", "弹唱", "B站", "160+ 疾走"]
+
+
+def test_persistent_library(folder):
+    path = folder / "db/library.db"
+    store = LibraryStore(path)
+    source = dict(title="【=LOVE 8周年】 song", source_url=BV_URL, source_type="yt-dlp")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        records = list(pool.map(lambda _: store.upsert_from_analysis({"bpm": 165}, **source), range(8)))
+    assert {r["id"] for r in records} == {1}
+    store = LibraryStore(path)
+    item = store.update_track(1, bpm=99, artist=" イコラブ ")
+    assert item["tags"] == ["Live", "B站", "<100 慢速"] and not item["manual_tags"]
+    source.update(source_url=BV_URL + "?trackid=3", title="[New] MV")
+    item = store.upsert_from_analysis({"bpm": 140, "engine": "beat_this"}, **source)
+    assert item["id"] == 1 and item["artist"] == "イコラブ" and item["bpm"] == 99
+    assert item["detected_bpm"] == 140 and item["engine"] == "beat_this"
+    assert item["tags"] == ["MV", "B站", "<100 慢速"]
+    store.update_track(1, tags=[" Test ", "Test", " "])
+    item = store.upsert_from_analysis({"bpm": 155}, **source)
+    assert item["tags"] == ["Test"] and item["manual_tags"] == 1
+    for tempo in (110, 120):
+        store.upsert_from_analysis({"bpm": tempo}, title="【イコラブ】 共演")
+    store.upsert_alias("イコラブ", "=LOVE")
+    assert store.reapply_rules() == 3
+    assert store.list_facets()["artists"] == [{"name": "=LOVE", "count": 3}]
+    assert store.list_tracks(artist="=LOVE", q="teST", tag="Test")[0]["id"] == 1
+    assert [r["bpm"] for r in store.list_tracks(sort="bpm_desc", bpm_min=110, bpm_max=120)] == [120, 110]
+    assert store.batch_update([1, 2, 2], artist="イコラブ", add_tags=["New"], remove_tags=["Test"]) == 2
+    assert store.list_tracks(sort="bpm_asc")[0]["tags"] == ["New"]
+    assert store.update_track(2, artist="")["artist"] == "未分类"
+    assert store.delete_tracks([1, 3]) == 2 and store.list_facets()["total"] == 1
+
+
+def test_reapply_automatic_fields(folder):
+    store = LibraryStore(folder / "library.db")
+    store.upsert_from_analysis({"bpm": 100}, title="Artist - Song")
+    store.update_track(1, title="[Band] Remix", bpm=160)
+    assert store.reapply_rules() == 1
+    item = store.list_tracks()[0]
+    assert item["artist"] == "Band" and item["tags"] == ["Remix", "本地", "160+ 疾走"]
+    assert item["manual_bpm"] and item["detected_bpm"] == 100
+    assert store.reapply_rules() == 0
+
+
+def test_library_api(api, url, monkeypatch):
+    def fetch(source):
+        audio = fetcher.fetch_audio_from_url(url + "/song.wav", allow_private_for_tests=True)
+        audio.source_url, audio.title, audio.meta_artist = source, "测试", "イコラブ"
+        return audio
+
+    monkeypatch.setattr(server, "fetch_audio_from_url", fetch)
+    _, result, _ = api("/api/analyze-url", json.dumps({"url": BV_URL + "?spm_id_from=x"}))
+    assert result["canonical_url"] == BV_URL and result["artist"] == "イコラブ"
+    assert result["record_id"] == 1 and "B站" in result["tags"]
+    path = "/api/library/1"
+    assert api(path, b'{"bpm":-1}', method="PATCH")[0] == 400
+    assert api(path, b'{"tags":"bad"}', method="PATCH")[0] == 400
+    assert api(path, b'{"id":2}', method="PATCH")[0] == 400
+    assert api(path, headers={"Origin": "https://example.org"}, method="DELETE")[0] == 403
+    assert api("/api/library?bpm_max=nan")[0] == 400
+    alias = {"alias": "イコラブ", "canonical_artist": "=LOVE"}
+    assert api("/api/aliases", json.dumps(alias))[1]["aliases"][0]["canonical_artist"] == "=LOVE"
+    assert api("/api/aliases/reapply", method="POST")[1] == {"updated": 1}
+    status, body, _ = api(path, b'{"bpm":165,"title":"New"}', method="PATCH")
+    assert status == 200 and body["item"]["manual_bpm"] and body["facets"]["total"] == 1
+    assert api("/api/library/batch", b'{"ids":[1],"action":"update","add_tags":["abc"]}')[1]["affected"] == 1
+    data = api("/api/library?q=ABC&artist=%3DLOVE&tag=abc&bpm_min=165&sort=title_asc")[1]
+    assert data["items"][0]["title"] == "New" and len(data["aliases"]) == 1
+    assert api("/api/library?bpm_max=160")[1]["items"] == []
+    status, csv_data, headers = api("/api/library/export?format=csv")
+    assert status == 200 and "tempopulse-library.csv" in headers["Content-Disposition"]
+    assert csv_data.decode().startswith("\ufeffid,title,artist,bpm,detected_bpm,confidence,tags,canonical_url,")
+    assert api("/api/library/export?format=json")[1] == data["items"]
+    assert api("/api/aliases/" + quote(alias["alias"]), method="DELETE")[1] == {"aliases": []}
+    assert api("/api/aliases")[1]["aliases"] == []
+    assert api(path, method="DELETE")[1]["deleted"] == 1
+    assert api(path, b'{"artist":"x"}', method="PATCH")[0] == 404
+    assert api("/api/library/batch", b'{"ids":[1],"action":"delete"}')[1]["affected"] == 0

@@ -1,12 +1,12 @@
 'use strict';
 
 const $ = id => document.getElementById(id);
-const tabs = [...document.querySelectorAll('[role="tab"]')];
+const tabs = [...document.querySelectorAll('.input-panel [role="tab"]')];
 const input = $('url-input');
 const audio = $('audio');
 const canvas = $('waveform-canvas');
 const context = canvas.getContext('2d');
-const historyItems = [];
+const sessions = new Map();
 let track, baseBpm, activeBpm, offsetMs;
 let neuralBeatFlags = [];
 let busy = false;
@@ -17,7 +17,8 @@ async function health() {
     const info = await (await fetch('/api/health')).json();
     badge.className = info.ffmpeg ? 'ready' : 'warning';
     const ready = info.beat_this ? 'Beat This! 神经网络引擎就绪' : '音频引擎就绪';
-    badge.textContent = !info.ffmpeg ? '未安装 ffmpeg' : ready + (info.yt_dlp ? ' · 支持网页解析' : '');
+    badge.textContent = !info.ffmpeg ? '未安装 ffmpeg' : ready;
+    badge.title = info.yt_dlp ? '支持网页解析' : '网页解析需要 yt-dlp';
   } catch {
     badge.className = 'warning';
     badge.textContent = '无法连接音频引擎';
@@ -122,10 +123,11 @@ async function analyze(kind, headers, body) {
     const response = await fetch('/api/analyze-' + kind, {method: 'POST', headers, body});
     const result = await response.json();
     if (!response.ok) return showError(result.error || '分析失败，请重试。');
-    historyItems.unshift(result);
-    historyItems.length = Math.min(historyItems.length, 5);
-    renderHistory();
+    sessions.delete(result.record_id);
+    sessions.set(result.record_id, result);
+    if (sessions.size > 2) sessions.delete(sessions.keys().next().value);
     selectTrack(result);
+    refreshLibrary().catch(libraryError);
   } catch {
     showError('无法完成检测，请检查本地服务是否正在运行。');
   } finally {
@@ -160,8 +162,8 @@ $('tap-reset').onclick = () => {
   $('stability').textContent = '稳定度 —';
 };
 document.addEventListener('keydown', event => {
-  if (event.code !== 'Space' || $('tap-panel').hidden || event.target.isContentEditable ||
-      event.target.matches('input,textarea,select')) return;
+  if (event.code !== 'Space' || $('detector-view').hidden || $('tap-panel').hidden ||
+      event.target.isContentEditable || event.target.matches('input,textarea,select,a,button:not(#tap-pad)')) return;
   event.preventDefault();
   if (!event.repeat) tap();
 });
@@ -170,27 +172,32 @@ function formatTime(seconds) {
   const pad = num => String(Math.floor(num)).padStart(2, '0');
   return pad(seconds / 60) + ':' + pad(seconds % 60);
 }
-function renderHistory() {
-  $('history').hidden = false;
-  $('recent').replaceChildren(...historyItems.map(item => {
-    const button = document.createElement('button');
-    const name = document.createElement('span');
-    const value = document.createElement('b');
-    name.textContent = button.title = item.title;
-    value.textContent = item.bpm.toFixed(1) + ' BPM';
-    button.append(name, value);
-    button.onclick = () => { if (!busy) selectTrack(item); };
-    return button;
+function renderHistory(items) {
+  $('history').hidden = !items.length;
+  $('recent').replaceChildren(...items.slice(0, 5).map(item => {
+    const entry = element('div', 'recent-entry');
+    const button = action('', () => {
+      if (busy) return;
+      const analysis = sessions.get(item.id) || {
+        ...item, record_id: item.id, bpm: item.detected_bpm, candidates: []
+      };
+      selectTrack(analysis, item);
+    });
+    button.title = item.title;
+    button.append(element('span', '', item.title), element('b', '', item.bpm.toFixed(1) + ' BPM'));
+    entry.append(button);
+    if (item.canonical_url) entry.append(videoLink(item, '↗'));
+    return entry;
   }));
 }
-function selectTrack(item) {
+function selectTrack(item, saved = item) {
   audio.pause();
   stopClicks();
   track = item;
   neuralBeatFlags = Array.isArray(track.beats) ? track.beats.map(isDownbeatTime) : [];
   $('error').hidden = $('guide').hidden = true;
   $('result-stage').hidden = false;
-  $('title').textContent = $('title').title = track.title;
+  showMetadata(saved);
   const source = {upload: '本地文件', direct: '音频直链', 'yt-dlp': '网页解析'}[track.source_type];
   const engine = {beat_this: 'Beat This!', dsp: 'DSP'}[track.engine];
   $('source').textContent = engine ? source + ' · ' + engine : source;
@@ -199,13 +206,23 @@ function selectTrack(item) {
     const button = document.createElement('button');
     button.textContent = candidate.bpm.toFixed(1) + ' BPM';
     button.title = '候选匹配度 ' + Math.round(100 * candidate.score) + '%';
-    button.onclick = () => setTempo(candidate.bpm, 1);
+    button.onclick = () => chooseTempo(candidate.bpm, 1);
     return button;
   }));
   offsetMs = 0;
   canvas.setAttribute('aria-valuemax', track.duration);
-  audio.src = track.audio_url;
-  setTempo(track.bpm, 1);
+  $('playback').hidden = !track.audio_url;
+  $('saved-info').hidden = !!track.audio_url;
+  document.querySelector('.candidates').hidden = !track.candidates.length;
+  if (track.audio_url) {
+    audio.src = track.audio_url;
+  } else {
+    audio.removeAttribute('src');
+    audio.load();
+    $('saved-info').textContent = track.source_url ? '音频未缓存 ' : '重新上传本地文件即可试听。';
+    if (track.source_url) $('saved-info').append(action('试听/重测', () => retest(item)));
+  }
+  restoreTempo(saved.bpm);
 }
 const markings = [[60, 'Largo · 广板'], [76, 'Adagio · 柔板'], [108, 'Andante · 行板'],
   [120, 'Moderato · 中板'], [156, 'Allegro · 快板'], [176, 'Vivace · 活板'],
@@ -225,7 +242,7 @@ function updateConfidenceBadge(bpm, rate) {
     badge.className = label === '高' ? 'high' : label === '低' ? 'low' : '';
     return;
   }
-  badge.textContent = '手动倍率 · ' + (rate === 0.5 ? '÷2 半速' : rate === 2 ? '×2 倍速' : rate + '×');
+  badge.textContent = rate === 1 ? '手动速度' : '手动倍率 · ' + (rate === 0.5 ? '÷2 半速' : '×2 倍速');
   badge.className = '';
 }
 function setTempo(bpm, rate) {
@@ -242,8 +259,17 @@ function setTempo(bpm, rate) {
   }
   syncGrid();
 }
+function restoreTempo(bpm) {
+  const ratio = bpm / track.bpm;
+  if (ratio === .5 || ratio === 2) setTempo(track.bpm, ratio);
+  else setTempo(bpm, 1);
+}
+function chooseTempo(bpm, rate) {
+  setTempo(bpm, rate);
+  saveResult({bpm: activeBpm});
+}
 for (const button of $('multipliers').children) {
-  button.onclick = () => setTempo(baseBpm, Number(button.dataset.rate));
+  button.onclick = () => chooseTempo(baseBpm, Number(button.dataset.rate));
 }
 function syncGrid() {
   $('offset').textContent = (offsetMs > 0 ? '+' : '') + offsetMs + 'ms';
@@ -285,7 +311,7 @@ const played = colors.getPropertyValue('--ink');
 const unplayed = colors.getPropertyValue('--border-strong');
 const accent = colors.getPropertyValue('--accent');
 function draw() {
-  if (!track || !canvas.clientWidth) return;
+  if (!track?.waveform || !canvas.clientWidth) return;
   const width = canvas.clientWidth, height = canvas.clientHeight;
   const scale = window.devicePixelRatio || 1;
   if (canvas.width !== Math.round(width * scale) || canvas.height !== Math.round(height * scale)) {
@@ -423,3 +449,476 @@ for (const name of ['playing', 'pause', 'ended', 'seeking', 'seeked', 'waiting']
   audio.addEventListener(name, updatePlayback);
 }
 audio.onloadedmetadata = draw;
+
+// Both views share the saved records. Session-only playback data stays separate.
+const views = [$('detector-tab'), $('library-tab')];
+let library = {items: [], facets: {artists: [], tags: [], total: 0}, aliases: []};
+let artistFilter = '', tagFilter = '', bandIndex = 0;
+const selectedIds = new Set();
+const bands = [
+  ['全部速度', 0, Infinity], ['<100 慢速', 0, 100], ['100-130 中速', 100, 130],
+  ['130-160 轻快', 130, 160], ['160+ 疾走', 160, Infinity]
+];
+
+function element(tag, className = '', text = '') {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.textContent = text;
+  return node;
+}
+function action(text, handler, className) {
+  const button = element('button', className, text);
+  button.type = 'button';
+  button.onclick = handler;
+  return button;
+}
+function switchView(tab) {
+  closePreview();
+  for (const view of views) {
+    view.setAttribute('aria-selected', view === tab);
+    view.tabIndex = view === tab ? 0 : -1;
+    $(view.getAttribute('aria-controls')).hidden = view !== tab;
+  }
+  const inLibrary = tab === $('library-tab');
+  document.querySelector('main').classList.toggle('expanded', inLibrary);
+  if (inLibrary) audio.pause();
+}
+views.forEach((tab, i) => {
+  tab.onclick = () => switchView(tab);
+  tab.onkeydown = event => {
+    const index = {ArrowLeft: 1-i, ArrowRight: 1-i, Home: 0, End: 1}[event.key];
+    if (index === undefined) return;
+    event.preventDefault();
+    switchView(views[index]);
+    views[index].focus();
+  };
+});
+function retest(item) {
+  if (busy) return;
+  switchView($('detector-tab'));
+  activate($('url-tab'));
+  input.value = item.source_url;
+  input.oninput();
+  $('url-panel').requestSubmit();
+  window.scrollTo(0, 0);
+}
+function libraryError(error) {
+  $('library-error').textContent = '曲库操作失败。' + error.message;
+  $('library-error').hidden = false;
+}
+async function request(path, method = 'GET', body) {
+  const options = {method};
+  if (body) {
+    options.headers = {'Content-Type': 'application/json'};
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(path, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || '请重试。');
+  return data;
+}
+let refreshVersion = 0;
+async function refreshLibrary() {
+  const version = ++refreshVersion;
+  const data = await request('/api/library');
+  if (version !== refreshVersion) return;
+  closePreview();
+  library = data;
+  $('library-error').hidden = true;
+  $('library-count').textContent = data.facets.total;
+  renderHistory(data.items);
+  renderAliases();
+  renderLibrary();
+  if (!track) return;
+  const saved = data.items.find(item => item.id === track.record_id);
+  if (saved) {
+    showMetadata(saved);
+    if (activeBpm !== saved.bpm) restoreTempo(saved.bpm);
+  } else {
+    audio.pause();
+    stopClicks();
+    sessions.delete(track.record_id);
+    track = null;
+    $('result-stage').hidden = true;
+    $('guide').hidden = busy || $('url-panel').hidden;
+  }
+}
+async function mutate(path, method, body) {
+  const data = await request(path, method, body);
+  await refreshLibrary();
+  return data;
+}
+function splitTags(value) {
+  return [...new Set(value.split(/[,，\n]/).map(t => t.trim()).filter(Boolean))];
+}
+function showMetadata(item) {
+  $('title').textContent = $('title').title = item.title;
+  if (document.activeElement !== $('result-artist')) $('result-artist').value = item.artist;
+  $('result-tags').replaceChildren(...item.tags.map(tag => {
+    const button = action(tag + ' ×', () => editTags(tags => tags.filter(t => t !== tag)), 'chip');
+    button.setAttribute('aria-label', '移除标签 ' + tag);
+    return button;
+  }));
+  $('result-link').replaceChildren();
+  if (item.canonical_url) $('result-link').append(videoLink(item, '原视频 ↗'));
+  $('save-status').textContent = '已自动保存';
+}
+let pendingSave = Promise.resolve();
+function saveResult(fields) {
+  const id = track.record_id;
+  $('save-status').textContent = '保存中…';
+  pendingSave = pendingSave.then(() => {
+    const changes = typeof fields === 'function' ? fields() : fields;
+    return mutate('/api/library/' + id, 'PATCH', changes);
+  }).catch(error => {
+    libraryError(error);
+    if (track?.record_id === id) $('save-status').textContent = '未保存';
+  });
+}
+function editTags(change) {
+  const current = track;
+  saveResult(() => {
+    const saved = library.items.find(item => item.id === current.record_id);
+    return {tags: change((saved || current).tags)};
+  });
+}
+$('result-artist').onchange = event => saveResult({artist: event.target.value});
+$('add-tag').onchange = event => {
+  const extra = splitTags(event.target.value);
+  if (extra.length) editTags(tags => [...tags, ...extra]);
+  event.target.value = '';
+};
+for (const field of [$('result-artist'), $('add-tag')]) {
+  field.onkeydown = event => {
+    if (event.key === 'Enter' && !event.isComposing) field.blur();
+  };
+}
+
+function filterButton(label, active, handler) {
+  const button = action(label, handler, 'chip');
+  button.setAttribute('aria-pressed', active);
+  return button;
+}
+function applyFilters() {
+  selectedIds.clear();
+  renderLibrary();
+}
+function resetFilters() {
+  $('search').value = artistFilter = tagFilter = '';
+  bandIndex = 0;
+  applyFilters();
+}
+$('search').oninput = applyFilters;
+$('sort').onchange = renderLibrary;
+
+function renderLibrary() {
+  if (previewTrigger && $('tracks').contains(previewTrigger)) closePreview();
+  const {facets, items} = library;
+  if (!facets.artists.some(a => a.name === artistFilter)) artistFilter = '';
+  if (!facets.tags.some(t => t.name === tagFilter)) tagFilter = '';
+  const artists = [{name: '', count: facets.total}, ...facets.artists];
+  $('artists').replaceChildren(...artists.map(({name, count}) => {
+    const button = filterButton('', artistFilter === name, () => {
+      artistFilter = name;
+      applyFilters();
+    });
+    button.append(element('span', '', name || '全部'), element('b', '', count));
+    button.title = name || '全部';
+    return button;
+  }));
+  $('bands').replaceChildren(...bands.map(([name], i) => filterButton(name, bandIndex === i, () => {
+    bandIndex = i;
+    applyFilters();
+  })));
+  $('tag-filters').replaceChildren(...facets.tags.map(({name, count}) => {
+    const button = filterButton(name, tagFilter === name, () => {
+      tagFilter = tagFilter === name ? '' : name;
+      applyFilters();
+    });
+    button.append(element('b', '', count));
+    return button;
+  }));
+  const q = $('search').value.trim().toLowerCase();
+  const [, min, max] = bands[bandIndex];
+  const matches = items.filter(item =>
+    (!artistFilter || item.artist === artistFilter) && (!tagFilter || item.tags.includes(tagFilter)) &&
+    item.bpm >= min && item.bpm < max &&
+    (!q || [item.title, item.artist, ...item.tags].some(text => text.toLowerCase().includes(q))));
+  const sort = $('sort').value;
+  if (sort !== 'updated_desc') matches.sort((a, b) => sort === 'bpm_asc' ? a.bpm - b.bpm : b.bpm - a.bpm);
+  for (const id of selectedIds) if (!matches.some(item => item.id === id)) selectedIds.delete(id);
+  updateSelection();
+  $('tracks').replaceChildren(...matches.map(trackRow));
+  if (!matches.length) {
+    const empty = element('div', 'empty', '曲库暂无匹配记录');
+    if (artistFilter || tagFilter || bandIndex || q) empty.append(action('重置筛选', resetFilters));
+    $('tracks').append(empty);
+  }
+}
+
+function trackRow(item) {
+  const row = element('article', 'track-row');
+  const check = element('input');
+  check.type = 'checkbox';
+  check.setAttribute('aria-label', '选择此曲目');
+  check.checked = selectedIds.has(item.id);
+  check.onchange = () => {
+    if (check.checked) selectedIds.add(item.id);
+    else selectedIds.delete(item.id);
+    updateSelection();
+  };
+  const speed = element('div', 'speed', item.bpm.toFixed(1));
+  speed.title = '检测 ' + item.detected_bpm.toFixed(1) + ' BPM · 置信度 ' + Math.round(item.confidence * 100) + '%';
+  speed.append(element('i', item.confidence >= .72 ? 'high' : item.confidence >= .45 ? 'medium' : 'low'));
+  const info = element('div', 'song');
+  const title = element('h3', '', item.title);
+  title.title = item.title;
+  const tags = element('div', 'wrap');
+  tags.append(element('span', 'artist', item.artist), ...item.tags.map(tag => element('span', 'tag', tag)));
+  info.append(title, tags);
+  const actions = element('div', 'wrap actions');
+  if (item.canonical_url) {
+    const link = videoLink(item);
+    info.append(link);
+    if (link.dataset.previewUrl) actions.append(action('预览', event => {
+      openPreview(link);
+      if (!event.detail) $('preview-close').focus();
+    }));
+    actions.append(action('试听/重测', () => retest(item)));
+  }
+  actions.append(action('编辑', () => {
+    const editor = row.querySelector('form');
+    if (editor) editor.remove();
+    else editRow(row, item);
+  }), action('删除', () => {
+    if (confirm('从曲库删除「' + item.title + '」？')) {
+      mutate('/api/library/' + item.id, 'DELETE').catch(libraryError);
+    }
+  }, 'danger'));
+  row.append(check, speed, info, actions);
+  return row;
+}
+function editRow(row, item) {
+  const form = element('form', 'wrap editor');
+  function field(name, value) {
+    const label = element('label', '', name);
+    const input = element('input');
+    input.value = value;
+    label.append(input);
+    form.append(label);
+    return input;
+  }
+  const artist = field('艺人', item.artist);
+  const tags = field('标签（逗号分隔）', item.tags.join(', '));
+  const bpm = field('BPM', item.bpm);
+  Object.assign(bpm, {type: 'number', step: 'any', min: '0', required: true});
+  const save = element('button', 'save', '保存');
+  form.append(save, action('取消', () => form.remove()));
+  form.onsubmit = async event => {
+    event.preventDefault();
+    // Only explicitly edited fields should become manual.
+    const changes = {};
+    if (artist.value !== item.artist) changes.artist = artist.value;
+    if (tags.value !== item.tags.join(', ')) changes.tags = splitTags(tags.value);
+    if (bpm.valueAsNumber !== item.bpm) changes.bpm = bpm.valueAsNumber;
+    if (!Object.keys(changes).length) return form.remove();
+    save.disabled = true;
+    try {
+      await mutate('/api/library/' + item.id, 'PATCH', changes);
+    } catch (error) {
+      libraryError(error);
+      save.disabled = false;
+    }
+  };
+  row.append(form);
+  artist.focus();
+}
+function updateSelection() {
+  $('batch').hidden = !selectedIds.size;
+  $('selection-count').textContent = '已选 ' + selectedIds.size + ' 首';
+}
+$('deselect').onclick = applyFilters;
+async function batch(action, fields = {}) {
+  const ids = [...selectedIds];
+  if (action === 'delete' && !confirm('从曲库删除已选的 ' + ids.length + ' 首曲目？')) return;
+  try {
+    await request('/api/library/batch', 'POST', {ids, action, ...fields});
+    selectedIds.clear();
+    $('batch-artist').reset();
+    $('batch-tags').reset();
+    await refreshLibrary();
+  } catch (error) {
+    libraryError(error);
+  }
+}
+$('batch-delete').onclick = () => batch('delete');
+$('batch-artist').onsubmit = event => {
+  event.preventDefault();
+  batch('update', {artist: event.target.elements[0].value});
+};
+$('batch-tags').onsubmit = event => {
+  event.preventDefault();
+  batch('update', {add_tags: splitTags(event.target.elements[0].value)});
+};
+function renderAliases() {
+  $('aliases').replaceChildren(...library.aliases.map(({alias, canonical_artist}) => {
+    const row = element('div');
+    const remove = action('×', () => {
+      mutate('/api/aliases/' + encodeURIComponent(alias), 'DELETE').catch(libraryError);
+    });
+    remove.setAttribute('aria-label', '移除别名 ' + alias);
+    row.append(element('span', '', alias + ' → ' + canonical_artist), remove);
+    return row;
+  }));
+}
+$('alias-form').onsubmit = async event => {
+  event.preventDefault();
+  try {
+    await mutate('/api/aliases', 'POST', {alias: $('alias').value, canonical_artist: $('canonical-artist').value});
+    $('alias-form').reset();
+    $('rule-status').textContent = '已添加，重应用可更新已有曲目。';
+  } catch (error) {
+    libraryError(error);
+  }
+};
+$('reapply').onclick = async () => {
+  try {
+    const {updated} = await mutate('/api/aliases/reapply', 'POST');
+    $('rule-status').textContent = '已更新 ' + updated + ' 首';
+  } catch (error) {
+    libraryError(error);
+  }
+};
+
+// Create remote media only after hover intent or an explicit preview request.
+function resolveVideoPreview(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+  const {hostname, pathname, searchParams} = parsed;
+  const bv = pathname.match(/^\/video\/(BV[0-9A-Za-z]+)\/?$/);
+  if (/(^|\.)bilibili\.com$/.test(hostname) && bv) {
+    const page = searchParams.get('p');
+    const p = /^[1-9]\d*$/.test(page) ? page : '1';
+    return {kind: 'iframe', label: 'B站纯视频预览', openUrl: url,
+      src: 'https://player.bilibili.com/player.html?bvid=' + bv[1] + '&p=' + p +
+        '&autoplay=1&muted=1&danmaku=0&high_quality=0'};
+  }
+  let id;
+  if (/(^|\.)youtu\.be$/.test(hostname)) id = pathname.split('/')[1];
+  else if (/(^|\.)youtube\.com$/.test(hostname)) {
+    if (pathname === '/watch') id = searchParams.get('v');
+    else if (pathname.startsWith('/shorts/')) id = pathname.split('/')[2];
+  }
+  if (id && /^[\w-]+$/.test(id)) {
+    return {kind: 'iframe', label: 'YouTube 纯视频预览', openUrl: url,
+      src: 'https://www.youtube-nocookie.com/embed/' + id + '?autoplay=1&mute=1&rel=0&modestbranding=1'};
+  }
+  if (/\.(mp4|webm)$/i.test(pathname)) {
+    return {kind: 'video', label: '视频直链预览', src: url, openUrl: url};
+  }
+  return null;
+}
+
+const popover = $('video-preview-popover');
+const stage = $('preview-stage');
+let previewTrigger, openTimer, closeTimer;
+function videoLink(item, text) {
+  const url = item.canonical_url;
+  const preview = resolveVideoPreview(url);
+  const host = new URL(url).hostname.replace(/^www\./, '');
+  let label = host;
+  if (preview?.kind === 'iframe') {
+    const bv = new URL(preview.src).searchParams.get('bvid');
+    label = bv ? 'B站 · ' + bv : 'YouTube';
+  }
+  const link = element('a', 'video-link', text || label + ' ↗');
+  Object.assign(link, {href: url, target: '_blank', rel: 'noopener noreferrer', title: url});
+  link.setAttribute('aria-label', '原视频 ↗ ' + label);
+  if (preview) {
+    link.dataset.previewUrl = url;
+    link.dataset.title = item.title;
+    link.onmouseenter = () => {
+      clearTimeout(closeTimer);
+      clearTimeout(openTimer);
+      openTimer = setTimeout(() => openPreview(link), 300);
+    };
+    link.onmouseleave = deferClose;
+  }
+  return link;
+}
+function deferClose() {
+  clearTimeout(openTimer);
+  clearTimeout(closeTimer);
+  closeTimer = setTimeout(closePreview, 240);
+}
+function closePreview() {
+  clearTimeout(openTimer);
+  clearTimeout(closeTimer);
+  const media = stage.firstElementChild;
+  if (media?.tagName === 'IFRAME') media.src = 'about:blank';
+  if (media?.tagName === 'VIDEO') {
+    media.pause();
+    media.removeAttribute('src');
+    media.load();
+  }
+  stage.replaceChildren();
+  popover.hidden = true;
+  previewTrigger = null;
+}
+function positionPreview() {
+  if (!previewTrigger) return;
+  if (!previewTrigger.isConnected) return closePreview();
+  const rect = previewTrigger.getBoundingClientRect();
+  const {width, height} = popover.getBoundingClientRect();
+  const below = rect.bottom + 8;
+  const above = rect.top - height - 8;
+  const top = below + height <= innerHeight - 12 ? below : above;
+  popover.style.left = Math.max(12, Math.min(rect.left, innerWidth - width - 12)) + 'px';
+  popover.style.top = Math.max(12, Math.min(top, innerHeight - height - 12)) + 'px';
+}
+function openPreview(link) {
+  const preview = resolveVideoPreview(link.dataset.previewUrl);
+  if (!preview || !link.isConnected) return;
+  clearTimeout(closeTimer);
+  clearTimeout(openTimer);
+  if (previewTrigger === link) return;
+  closePreview();
+  previewTrigger = link;
+  $('preview-title').textContent = link.dataset.title;
+  $('preview-open').href = preview.openUrl;
+  const media = element(preview.kind);
+  media.title = preview.label;
+  if (preview.kind === 'iframe') {
+    media.referrerPolicy = 'no-referrer';
+    media.allow = 'autoplay; fullscreen; picture-in-picture';
+    media.setAttribute('frameborder', '0');
+  } else {
+    media.muted = media.autoplay = media.playsInline = media.controls = true;
+    media.defaultMuted = true;
+  }
+  media.src = preview.src;
+  stage.replaceChildren(media);
+  popover.hidden = false;
+  positionPreview();
+}
+popover.onmouseenter = () => {
+  clearTimeout(closeTimer);
+  clearTimeout(openTimer);
+};
+popover.onmouseleave = deferClose;
+$('preview-close').onclick = closePreview;
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') closePreview();
+});
+document.addEventListener('click', event => {
+  if (!popover.contains(event.target)) closePreview();
+}, true);
+window.addEventListener('resize', positionPreview);
+window.addEventListener('scroll', positionPreview, true);
+window.addEventListener('pagehide', closePreview);
+refreshLibrary().catch(libraryError);

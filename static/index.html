@@ -20,12 +20,19 @@
   </svg>
   <main>
     <header>
-      <div class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
-      <h1>BPM 测速台</h1>
-      <span class="subtitle">网址解析 · 音频测速 · 节拍核对</span>
+      <div class="brand">
+        <div class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+        <h1>BPM 测速台</h1>
+      </div>
+      <nav id="views" role="tablist" aria-label="工作区">
+        <button id="detector-tab" role="tab" aria-selected="true" aria-controls="detector-view">测速台</button>
+        <button id="library-tab" role="tab" aria-selected="false" aria-controls="library-view" tabindex="-1">我的曲库 <b id="library-count">0</b></button>
+      </nav>
       <div id="health" role="status">检查音频引擎…</div>
     </header>
 
+    <div id="library-error" role="alert" hidden></div>
+    <div id="detector-view" role="tabpanel" aria-labelledby="detector-tab">
     <section class="panel input-panel" aria-label="音频输入">
       <div role="tablist" aria-label="输入方式">
         <button id="url-tab" role="tab" aria-selected="true" aria-controls="url-panel"><svg><use href="#link"/></svg>输入网址</button>
@@ -101,6 +108,15 @@
         </div>
       </div>
       <div class="candidates"><span class="label">候选速度</span><div id="peaks"></div></div>
+      <div id="metadata" class="wrap">
+        <label>艺人 <input id="result-artist" aria-label="艺人"></label>
+        <div id="result-tags" class="wrap"></div>
+        <input id="add-tag" placeholder="+ 标签" aria-label="添加标签，回车保存">
+        <span id="result-link"></span>
+        <span id="save-status" role="status"></span>
+      </div>
+      <div id="saved-info" hidden></div>
+      <div id="playback">
       <canvas id="waveform-canvas" role="slider" aria-label="播放进度" aria-valuemin="0" tabindex="0"></canvas>
       <audio id="audio" preload="metadata"></audio>
       <div class="controls">
@@ -114,10 +130,62 @@
           <button id="align" aria-label="重置节拍偏移" title="重置节拍偏移"><svg><use href="#reset"/></svg></button>
         </div>
       </div>
+      </div>
     </section>
     <section id="history" aria-label="最近检测" hidden>
       <h2 class="label">最近检测</h2><div id="recent"></div>
     </section>
+    </div>
+
+    <div id="library-view" role="tabpanel" aria-labelledby="library-tab" hidden>
+      <aside class="panel">
+        <h2>艺人分类</h2>
+        <div id="artists"></div>
+        <details id="rules">
+          <summary>艺人别名规则</summary>
+          <div id="aliases"></div>
+          <form id="alias-form">
+            <input id="alias" placeholder="别名" aria-label="别名" required>
+            <input id="canonical-artist" placeholder="归并至" aria-label="归并至" required>
+            <button>添加</button>
+          </form>
+          <button id="reapply">重应用到曲库</button>
+          <p id="rule-status" role="status"></p>
+        </details>
+      </aside>
+      <section class="panel" aria-label="曲目列表">
+        <div class="toolbar">
+          <div class="wrap tools">
+            <input type="search" id="search" aria-label="搜索歌名、艺人或标签" placeholder="搜索歌名、艺人或标签...">
+            <select id="sort" aria-label="排序">
+              <option value="updated_desc">最新保存</option>
+              <option value="bpm_asc">BPM 从低到高</option>
+              <option value="bpm_desc">BPM 从高到低</option>
+            </select>
+            <a class="export" href="/api/library/export?format=csv" download>导出 CSV</a>
+            <a class="export" href="/api/library/export?format=json" download>导出 JSON</a>
+            <span title="已预留 TagEnricher 接口，当前仅使用本地规则"><button disabled>AI 整理（待接入）</button></span>
+          </div>
+          <div class="wrap" id="bands" role="group" aria-label="速度范围"></div>
+          <div class="wrap" id="tag-filters" role="group" aria-label="标签筛选"></div>
+        </div>
+        <div class="wrap" id="batch" hidden>
+          <b id="selection-count"></b>
+          <form id="batch-artist"><input placeholder="批量改艺人" aria-label="批量改艺人" required><button>应用</button></form>
+          <form id="batch-tags"><input placeholder="批量加 Tag" aria-label="批量加 Tag" required><button>应用</button></form>
+          <button class="danger" id="batch-delete">批量删除</button><button id="deselect">清空选择</button>
+        </div>
+        <div id="tracks"></div>
+      </section>
+    </div>
   </main>
+  <div id="video-preview-popover" role="dialog" aria-label="视频预览" hidden>
+    <div class="preview-bar">
+      <b id="preview-title"></b><span>静音预览</span>
+      <a id="preview-open" target="_blank" rel="noopener noreferrer">打开原页 ↗</a>
+      <button id="preview-close" aria-label="关闭预览">×</button>
+    </div>
+    <div id="preview-stage"></div>
+  </div>
 </body>
 </html>

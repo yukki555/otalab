@@ -13,7 +13,14 @@
 - **核对节拍**。播放后打开「节拍器核对」，点击或拖动波形跳转。Beat This! 在原始 BPM 下按检测到的时间逐拍画线和发声，小节首拍的线更高、更亮，提示音更高。最后一个检测到的节拍之后不再补拍。DSP 或切换到其他速度时使用等间距网格。切换候选速度、半速或倍速不会改变歌曲播放速度，可用 ±20 ms 同步调整网格和点击声。
 - **手动打拍**。切换到该页后随音乐点击拍板或按空格键。「重置」清除计数和速度。
 
-页面保留本次会话最近 5 首。服务在项目目录临时缓存最多 8 首，淘汰或正常退出时清理。网址获取会访问目标网站，本地上传的音频留在本机。
+## 我的曲库
+
+每次成功检测都会写入本机的 `data/library.db`（SQLite，已忽略 Git 跟踪）。同一规范化网址重测会更新原记录，B 站不同分 P 分开保存。本地文件每次上传生成独立记录。测速台底部显示最近更新的 5 首，刷新后仍可查看。
+
+- **核对和修改**。在结果页修改艺人、增删标签或切换候选速度与倍率时自动保存。曲库中可按艺人、速度区间、标签筛选，搜索标题、艺人和标签，按时间或 BPM 排序。点击「编辑」修改单曲，勾选多首后可批量改艺人、加标签或删除。多个标签用逗号分隔。
+- **本地规则**。系统按标题、网页艺人信息、平台和 BPM 自动分类。在「艺人别名规则」添加如 `イコラブ → =LOVE` 的映射，再点「重应用到曲库」即可归并已有曲目。重测保留手动设置的 BPM、艺人和标签。重应用也会归并命中别名的手动艺人。修改 BPM 只在标签仍由系统管理时刷新速度标签。默认使用 `library.py` 的 `LocalRuleEnricher`，可通过 `LibraryStore(enricher=...)` 接入其他 `TagEnricher`。当前没有调用 AI 服务。
+- **预览和试听**。悬停在 B 站 BV、YouTube 或 MP4/WebM 直链上，或点击「预览」，可静音预览。按 Esc、点击外部或关闭按钮停止。预览会连接第三方播放器或媒体站点，播放受网络、浏览器自动播放策略和站点嵌入权限影响。网址曲目可点「试听/重测」重新获取音频。
+- **存储与导出**。曲库仅存元数据，不存音视频文件。分析与试听沿用项目目录中的临时文件，服务最多缓存 2 首，淘汰或正常退出时清理。缓存失效后，本地文件需重新上传。CSV（UTF-8 BOM）和 JSON 导出包含全部曲目。数据库和 JSON 包含原始网址，分享前请检查网址参数中是否有敏感信息。
 
 ## 本地 API
 
@@ -23,8 +30,16 @@
 | `POST /api/analyze-url` | 发送 JSON `{"url":"https://example.org/song.mp3"}`。拒绝内网和回环地址。 |
 | `POST /api/analyze-upload` | 发送原始音频，可用 `X-Filename` 传 URL 编码的文件名，或使用表单字段 `file`。 |
 | `GET /api/audio/<token>` | 读取缓存音频，支持单段字节 Range 请求。 |
+| `GET /api/library` | 返回 `items`、全库 `facets` 和 `aliases`。可用 `artist`、`tag`、`q`、`bpm_min`、`bpm_max`（含边界）和 `sort`（`updated_desc`、`bpm_asc`、`bpm_desc`、`title_asc`）。 |
+| `GET /api/library/export?format=csv` | 下载完整曲库，格式为 `csv` 或 `json`。 |
+| `PATCH /api/library/<id>` | 提交 `title`、`artist`、`tags` 数组或正数 `bpm`，返回 `item` 和 `facets`。 |
+| `DELETE /api/library/<id>` | 删除一条记录，返回 `deleted` 和 `facets`。 |
+| `POST /api/library/batch` | 提交 `ids` 数组和 `action`（`update` 或 `delete`）。更新可带 `artist`、`add_tags` 和 `remove_tags`。 |
+| `GET /api/aliases`、`POST /api/aliases` | 查询别名或提交 `alias`、`canonical_artist` 设置映射。 |
+| `DELETE /api/aliases/<alias>` | 删除 URL 编码的别名。 |
+| `POST /api/aliases/reapply` | 重新应用规则，返回实际更新的曲目数 `updated`。 |
 
-分析成功返回 BPM、置信度、候选速度、时长、首拍偏移、240 点波形、标题、来源和 `audio_url`。错误返回相应 HTTP 状态码和 `{"error":"中文提示"}`。
+分析成功返回 BPM、置信度、候选速度、时长、首拍偏移、240 点波形、标题、来源、`audio_url`、`record_id`、`canonical_url`、`artist` 和 `tags`。分析响应的 `bpm` 是本次检测值，曲库同时保留 `detected_bpm` 和可编辑的 `bpm`。错误返回相应 HTTP 状态码和 `{"error":"中文提示"}`。
 
 分析结果还包含 `engine`（`beat_this` 或 `dsp`）、`beats`（节拍时间）和 `downbeats`（小节首拍时间）。时间戳以音频起点为零，单位为秒。DSP 的两个时间数组均为空。Python 调用 `analyze_audio_file(path, backend="auto")` 时可改用 `"dsp"` 跳过模型，或用 `"beat_this"` 在模型不可用或推理异常时抛出 `AudioAnalysisError`。检测到的有效拍间隔不足时仍会回退到 DSP。
 

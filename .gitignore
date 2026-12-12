@@ -5,3 +5,4 @@ __pycache__/
 .DS_Store
 bpm_url_*/
 bpm_upload_*/
+data/
