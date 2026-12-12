@@ -244,6 +244,18 @@ a:hover { text-decoration: underline; }
 #save-status { margin-left: auto; }
 #save-status::before { content: '•'; color: var(--success); margin-right: 4px; }
 .video-link { font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+#result-link, .link-row { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; }
+.song .link-row { display: flex; margin-top: 6px; }
+button.copy-link, #library-view button.copy-link {
+  padding: 2px 8px; font-size: 11px; line-height: 16px; border-radius: 6px;
+  color: var(--ink-secondary); background: #FCFBF8; border: 1px solid var(--border);
+}
+button.copy-link:hover, #library-view button.copy-link:hover {
+  color: var(--ink); border-color: var(--border-strong); background: var(--surface-subtle);
+}
+button.copy-link.copied, #library-view button.copy-link.copied {
+  color: var(--success); background: var(--success-soft); border-color: #B7DEC7;
+}
 .recent-entry { display: flex; align-items: center; max-width: 100%; background: white; border: 1px solid var(--border); border-radius: 9px; }
 #recent button { border: 0; padding: 8px 12px; }
 .recent-entry a { padding: 6px 10px; border-left: 1px solid var(--border); font-size: 15px; flex: none; }
@@ -309,7 +321,7 @@ select { height: 36px; cursor: pointer; }
 .speed .medium { background: #F7BC6A; }
 .song h3 { font-size: 15px; margin: 0 0 7px; }
 .song .wrap { gap: 5px; }
-.song .video-link { display: inline-block; margin-top: 6px; max-width: 100%; }
+.song .video-link { display: inline-block; max-width: 100%; }
 .tag, .artist { font-size: 11px; padding: 3px 8px; border-radius: 12px; color: var(--ink-secondary); background: #F4F2ED; overflow-wrap: anywhere; }
 .artist { background: var(--accent-soft); color: var(--accent-hover); font-weight: 650; }
 .editor { grid-column: 1 / -1; align-items: end; padding-top: 12px; border-top: 1px dashed var(--border); }

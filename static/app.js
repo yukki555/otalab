@@ -560,7 +560,7 @@ function showMetadata(item) {
     return button;
   }));
   $('result-link').replaceChildren();
-  if (item.canonical_url) $('result-link').append(videoLink(item, '原视频 ↗'));
+  if (item.canonical_url) $('result-link').append(videoLink(item, '原视频 ↗'), copyLinkButton(item.canonical_url));
   $('save-status').textContent = '已自动保存';
 }
 let pendingSave = Promise.resolve();
@@ -679,7 +679,9 @@ function trackRow(item) {
   const actions = element('div', 'wrap actions');
   if (item.canonical_url) {
     const link = videoLink(item);
-    info.append(link);
+    const linkRow = element('div', 'link-row');
+    linkRow.append(link, copyLinkButton(item.canonical_url));
+    info.append(linkRow);
     if (link.dataset.previewUrl) actions.append(action('预览', event => {
       openPreview(link);
       if (!event.detail) $('preview-close').focus();
@@ -827,6 +829,37 @@ function resolveVideoPreview(url) {
 const popover = $('video-preview-popover');
 const stage = $('preview-stage');
 let previewTrigger, openTimer, closeTimer;
+async function copyText(text) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {}
+  }
+  const area = Object.assign(document.createElement('textarea'), {value: text});
+  area.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+  document.body.append(area);
+  area.select();
+  const ok = document.execCommand('copy');
+  area.remove();
+  return ok;
+}
+function copyLinkButton(url) {
+  let timer;
+  const button = action('复制链接', async () => {
+    const ok = await copyText(url);
+    clearTimeout(timer);
+    button.textContent = ok ? '✓ 已复制' : '复制失败';
+    button.classList.toggle('copied', ok);
+    timer = setTimeout(() => {
+      button.textContent = '复制链接';
+      button.classList.remove('copied');
+    }, 1600);
+  }, 'copy-link');
+  button.title = '复制链接：' + url;
+  button.setAttribute('aria-label', '复制视频链接');
+  return button;
+}
 function videoLink(item, text) {
   const url = item.canonical_url;
   const preview = resolveVideoPreview(url);
