@@ -4,6 +4,13 @@ const $ = id => document.getElementById(id);
 const tabs = [...document.querySelectorAll('.input-panel [role="tab"]')];
 const input = $('url-input');
 const audio = $('audio');
+const practiceVideo = $('practice-video');
+const viewport = $('video-viewport');
+let videoMode = false, videoRequest = 0;
+let mirrored = false, zoom = 1, panX = 0, panY = 0, panStart;
+function activeMedia() {
+  return videoMode ? practiceVideo : audio;
+}
 const canvas = $('waveform-canvas');
 const context = canvas.getContext('2d');
 const sessions = new Map();
@@ -11,6 +18,7 @@ let track, baseBpm, activeBpm, offsetMs;
 let neuralBeatFlags = [], neuralBeatLeds = [];
 let practiceRate = 1, countInEnabled = false, countIn = null;
 let loopA = null, loopB = null, loopEnabled = false, snapBars = true;
+let activeBookmark = null;
 let barAnchors = [];
 let busy = false;
 
@@ -133,6 +141,7 @@ async function analyze(kind, headers, body) {
     if (sessions.size > 2) sessions.delete(sessions.keys().next().value);
     selectTrack(result);
     refreshLibrary().catch(libraryError);
+    return result;
   } catch {
     showError('无法完成检测，请检查本地服务是否正在运行。');
   } finally {
@@ -197,8 +206,10 @@ function renderHistory(items) {
 }
 function selectTrack(item, saved = item) {
   stopPlayback();
+  closeVideo();
   if (track !== item) setPracticeRate(1);
   loopA = loopB = null;
+  activeBookmark = null;
   loopEnabled = false;
   track = item;
   neuralBeatFlags = Array.isArray(track.beats) ? track.beats.map(isDownbeatTime) : [];
@@ -224,7 +235,12 @@ function selectTrack(item, saved = item) {
   }));
   offsetMs = 0;
   canvas.setAttribute('aria-valuemax', track.duration);
-  $('playback').hidden = !track.audio_url;
+  $('playback').classList.toggle('uncached', !track.audio_url);
+  $('open-video-btn').disabled = !(track.canonical_url || track.source_url || track.has_video);
+  $('bookmark-form').reset();
+  $('bookmark-status').textContent = '';
+  renderBookmarks();
+  if (!track.audio_url) loadBookmarks(item);
   $('saved-info').hidden = !!track.audio_url;
   document.querySelector('.candidates').hidden = !track.candidates.length;
   if (track.audio_url) {
@@ -330,8 +346,10 @@ function updatePracticeBpm() {
 function setPracticeRate(rate) {
   cancelCountIn();
   practiceRate = rate;
-  audio.preservesPitch = audio.mozPreservesPitch = audio.webkitPreservesPitch = true;
-  audio.defaultPlaybackRate = audio.playbackRate = practiceRate;
+  for (const media of [audio, practiceVideo]) {
+    media.preservesPitch = media.mozPreservesPitch = media.webkitPreservesPitch = true;
+    media.defaultPlaybackRate = media.playbackRate = practiceRate;
+  }
   for (const button of $('practice-rates').children) {
     button.setAttribute('aria-pressed', Number(button.dataset.rate) === rate);
   }
@@ -357,9 +375,9 @@ function getBarAnchors() {
   }
   return anchors;
 }
-function snapToBar(seconds) {
+function snapToBar(seconds, snap = snapBars) {
   const time = clampTime(seconds);
-  if (!snapBars || !barAnchors.length) return {time, barIndex: null};
+  if (!snap || !barAnchors.length) return {time, barIndex: null};
   let i = lowerBound(barAnchors, time);
   if (i && (i === barAnchors.length || time - barAnchors[i - 1] <= barAnchors[i] - time)) i--;
   return {time: barAnchors[i], barIndex: i};
@@ -381,17 +399,23 @@ function updateLoop() {
     info = bars + formatTime(loopA) + ' – ' + formatTime(loopB);
   }
   $('loop-info').textContent = info;
+  if (activeBookmark && (activeBookmark.start_time !== loopA || activeBookmark.end_time !== loopB)) {
+    activeBookmark = null;
+  }
+  for (const chip of $('bookmark-list').children) {
+    chip.classList.toggle('active', loopEnabled && +chip.dataset.id === activeBookmark?.id);
+  }
   draw();
   startClicks();
 }
 $('loop-set-a').onclick = () => {
-  loopA = snapToBar(audio.currentTime).time;
+  loopA = snapToBar(activeMedia().currentTime).time;
   if (!hasLoop()) loopB = null;
   loopEnabled = hasLoop();
   updateLoop();
 };
 $('loop-set-b').onclick = () => {
-  loopB = snapToBar(audio.currentTime).time;
+  loopB = snapToBar(activeMedia().currentTime).time;
   if (loopA === null) loopA = barAnchors[lowerBound(barAnchors, loopB) - 4] ?? 0;
   if (!hasLoop()) {
     const i = barAnchors.indexOf(loopA);
@@ -413,7 +437,7 @@ function shiftLoop(direction) {
     loopA = Math.max(0, Math.min(track.duration - span, loopA + direction * span));
     loopB = clampTime(loopA + span);
   }
-  if (!audio.paused || countIn) seek(loopA);
+  if (!activeMedia().paused || countIn) seek(loopA);
   updateLoop();
 }
 $('loop-prev').onclick = () => shiftLoop(-1);
@@ -422,10 +446,15 @@ $('loop-toggle').onclick = () => { loopEnabled = !loopEnabled; updateLoop(); };
 $('loop-snap').onclick = () => { snapBars = !snapBars; updateLoop(); };
 $('loop-clear').onclick = () => { loopA = loopB = null; updateLoop(); };
 document.addEventListener('keydown', event => {
-  if ($('detector-view').hidden || $('result-stage').hidden || $('playback').hidden ||
+  if (event.defaultPrevented || $('detector-view').hidden || $('result-stage').hidden || !track?.audio_url ||
       event.ctrlKey || event.metaKey || event.altKey || event.repeat ||
       event.target.closest?.('input,textarea,select,[contenteditable]')) return;
-  const id = {KeyA: 'loop-set-a', KeyB: 'loop-set-b', KeyL: 'loop-toggle',
+  const id = {
+    Space: $('tap-panel').hidden && 'play-btn',
+    ArrowLeft: event.shiftKey ? 'step-prev-frame' : 'step-prev-beat',
+    ArrowRight: event.shiftKey ? 'step-next-frame' : 'step-next-beat',
+    KeyM: !$('video-stage').hidden && 'video-mirror', KeyF: 'immersive-toggle',
+    KeyA: 'loop-set-a', KeyB: 'loop-set-b', KeyL: 'loop-toggle',
     BracketLeft: 'loop-prev', BracketRight: 'loop-next'}[event.code];
   if (!id || $(id).disabled) return;
   event.preventDefault();
@@ -446,7 +475,7 @@ function draw() {
   }
   context.setTransform(scale, 0, 0, scale, 0, 0);
   context.clearRect(0, 0, width, height);
-  const time = audio.currentTime;
+  const time = activeMedia().currentTime;
   const pxPerSecond = width / track.duration;
   const x = time * pxPerSecond;
   const step = Math.min(track.analyzed_duration, track.duration) * pxPerSecond / track.waveform.length;
@@ -493,9 +522,24 @@ function draw() {
 new ResizeObserver(draw).observe(canvas);
 function seek(time) {
   cancelCountIn();
-  audio.currentTime = clampTime(time);
+  activeMedia().currentTime = clampTime(time);
   draw();
 }
+function step(direction, frame) {
+  stopPlayback();
+  const now = activeMedia().currentTime;
+  let target = now + direction * (frame ? 1 / 30 : 60 / activeBpm);
+  if (!frame && useNeuralBeats()) {
+    const index = direction > 0 ? nextBeat(now + .001) : nextBeat(now - .001) - 1;
+    if (index >= 0 && index < track.beats.length) target = beatTime(index);
+  }
+  seek(target);
+}
+$('step-prev-beat').onclick = () => step(-1, false);
+$('step-next-beat').onclick = () => step(1, false);
+$('step-prev-frame').onclick = () => step(-1, true);
+$('step-next-frame').onclick = () => step(1, true);
+
 let dragMarker = null;
 function markerAt(event) {
   const rect = canvas.getBoundingClientRect();
@@ -528,8 +572,7 @@ canvas.onpointerup = event => {
 };
 canvas.onlostpointercapture = () => { dragMarker = null; };
 canvas.onkeydown = event => {
-  const target = {ArrowLeft: audio.currentTime - 5, ArrowRight: audio.currentTime + 5,
-    Home: 0, End: track.duration}[event.key];
+  const target = {Home: 0, End: track.duration}[event.key];
   if (target === undefined) return;
   event.preventDefault();
   seek(target);
@@ -561,14 +604,15 @@ function stopClicks() {
   metro.classList.remove('beat');
 }
 function wrapLoop() {
-  if (!loopEnabled || audio.paused || audio.seeking || audio.currentTime < loopB - .02) return false;
-  audio.currentTime = loopA;
+  const media = activeMedia();
+  if (!loopEnabled || media.paused || media.seeking || media.currentTime < loopB - .02) return false;
+  media.currentTime = loopA;
   stopClicks(); // The seeked event restarts the scheduler at A.
   return true;
 }
 function schedule() {
-  if (wrapLoop() || !enabled || audio.paused || audio.seeking) return;
-  const now = audio.currentTime;
+  if (wrapLoop() || !enabled || activeMedia().paused || activeMedia().seeking) return;
+  const now = activeMedia().currentTime;
   const end = loopEnabled ? loopB : track.duration;
   beatIndex = Math.max(beatIndex, nextBeat(now - .01));
   while (beatTime(beatIndex) <= now + .12 * practiceRate && beatTime(beatIndex) < end) {
@@ -583,8 +627,8 @@ function schedule() {
 }
 function startClicks() {
   stopClicks();
-  if ((!enabled && !loopEnabled) || !running || audio.paused || audio.seeking) return;
-  beatIndex = nextBeat(audio.currentTime - .01);
+  if ((!enabled && !loopEnabled) || !running || activeMedia().paused || activeMedia().seeking) return;
+  beatIndex = nextBeat(activeMedia().currentTime - .01);
   timer = setInterval(schedule, 25);
   schedule();
 }
@@ -611,13 +655,13 @@ function lightBeat(index) {
   litBeat = index;
 }
 function playbackBeat() {
-  const n = nextBeat(audio.currentTime + 1e-6) - 1;
+  const n = nextBeat(activeMedia().currentTime + 1e-6) - 1;
   if (!useNeuralBeats()) return (n % 4 + 4) % 4;
-  if (n < 0 || (n === track.beats.length - 1 && audio.currentTime - beatTime(n) >= 60 / activeBpm)) return -1;
+  if (n < 0 || (n === track.beats.length - 1 && activeMedia().currentTime - beatTime(n) >= 60 / activeBpm)) return -1;
   return neuralBeatLeds[n];
 }
 function updatePlayButton() {
-  const playing = countIn || !audio.paused;
+  const playing = countIn || !activeMedia().paused;
   $('play-btn').querySelector('use').setAttribute('href', playing ? '#pause' : '#play');
   $('play-btn').querySelector('span').textContent = playing ? '暂停' : '播放';
 }
@@ -632,7 +676,7 @@ function cancelCountIn() {
 }
 function stopPlayback() {
   cancelCountIn();
-  audio.pause();
+  activeMedia().pause();
   cancelAnimationFrame(animation);
   running = false;
   stopClicks();
@@ -644,9 +688,9 @@ $('count-in-toggle').onclick = () => {
   $('count-in-toggle').setAttribute('aria-pressed', countInEnabled);
   if (!countInEnabled) cancelCountIn();
 };
-async function playAudio() {
+async function playMedia() {
   try {
-    await audio.play();
+    await activeMedia().play();
   } catch (error) {
     if (error.name !== 'AbortError') showError('无法播放音频，请检查浏览器格式支持或重新检测。');
   }
@@ -667,7 +711,7 @@ async function startCountIn() {
     const i = Math.floor(elapsed / beatSec);
     if (i >= 4) {
       cancelCountIn();
-      return playAudio();
+      return playMedia();
     }
     lightBeat(i);
     $('count-in-status').textContent = '预备拍 ' + (i + 1);
@@ -676,24 +720,26 @@ async function startCountIn() {
   tick();
 }
 $('play-btn').onclick = async () => {
-  if (countIn || !audio.paused) return stopPlayback();
+  const media = activeMedia();
+  if (countIn || !media.paused) return stopPlayback();
   try {
     if (countInEnabled) {
-      audio.currentTime = loopEnabled ? loopA : audio.currentTime;
+      if (loopEnabled) media.currentTime = loopA;
       return await startCountIn();
     }
-    if (loopEnabled && (audio.currentTime < loopA - .05 || audio.currentTime >= loopB - .05)) {
-      audio.currentTime = loopA;
+    if (loopEnabled && (media.currentTime < loopA - .05 || media.currentTime >= loopB - .05)) {
+      media.currentTime = loopA;
     }
     if (enabled) await ctx.resume();
-    await playAudio();
+    await playMedia();
   } catch {
     cancelCountIn();
     showError('无法开始播放，请检查浏览器的音频权限。');
   }
 };
 function updatePlayback() {
-  running = !audio.paused && !audio.seeking && audio.readyState >= 3;
+  const media = activeMedia();
+  running = !media.paused && !media.seeking && media.readyState >= 3;
   updatePlayButton();
   cancelAnimationFrame(animation);
   function frame() {
@@ -705,17 +751,251 @@ function updatePlayback() {
   frame();
   startClicks();
 }
-for (const name of ['playing', 'pause', 'ended', 'seeking', 'seeked', 'waiting']) {
-  audio.addEventListener(name, updatePlayback);
+for (const media of [audio, practiceVideo]) {
+  for (const name of ['playing', 'pause', 'ended', 'seeking', 'seeked', 'waiting', 'loadedmetadata']) {
+    media.addEventListener(name, () => {
+      if (media !== activeMedia()) return;
+      updatePlayback();
+      // Short loops at the media boundary can end between scheduler ticks.
+      if (name === 'ended' && loopEnabled && media.ended) {
+        media.currentTime = loopA;
+        playMedia();
+      }
+    });
+  }
 }
-// Short loops ending at the media boundary may finish between two scheduler ticks.
-audio.onended = () => {
-  if (loopEnabled && audio.ended) {
-    audio.currentTime = loopA;
-    playAudio();
+
+// Keep the previous player usable until the replacement has valid metadata.
+function switchMedia(toVideo) {
+  if (videoMode === toVideo) return;
+  const previous = activeMedia();
+  const resume = !previous.paused;
+  const time = previous.currentTime;
+  previous.pause();
+  stopClicks();
+  videoMode = toVideo;
+  const media = activeMedia();
+  media.preservesPitch = true;
+  media.playbackRate = practiceRate;
+  media.currentTime = clampTime(time);
+  updatePlayback();
+  if (resume) playMedia();
+}
+function setImmersive(value) {
+  document.body.classList.toggle('immersive-practice', value);
+  $('immersive-toggle').setAttribute('aria-pressed', value);
+  $('immersive-toggle').textContent = value ? '退出沉浸 (F / Esc)' : '沉浸模式';
+  $('immersive-exit').hidden = !value || !$('video-stage').hidden;
+  if (value) {
+    closePreview();
+    window.scrollTo(0, 0);
+  }
+}
+$('immersive-toggle').onclick = () => setImmersive(!document.body.classList.contains('immersive-practice'));
+$('immersive-exit').onclick = () => setImmersive(false);
+
+function updateVideoView() {
+  const maxX = viewport.clientWidth * (zoom - 1) / 2;
+  const maxY = viewport.clientHeight * (zoom - 1) / 2;
+  panX = Math.max(-maxX, Math.min(maxX, panX));
+  panY = Math.max(-maxY, Math.min(maxY, panY));
+  practiceVideo.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom}) scaleX(${mirrored ? -1 : 1})`;
+  viewport.classList.toggle('zoomed', zoom > 1);
+  $('video-mirror').setAttribute('aria-pressed', mirrored);
+  for (const button of $('video-zoom').children) {
+    button.setAttribute('aria-pressed', +button.dataset.zoom === zoom);
+  }
+}
+new ResizeObserver(updateVideoView).observe(viewport);
+$('video-mirror').onclick = () => {
+  mirrored = !mirrored;
+  updateVideoView();
+};
+for (const button of $('video-zoom').children) {
+  button.onclick = () => {
+    zoom = +button.dataset.zoom;
+    updateVideoView();
+  };
+}
+function resetView() {
+  zoom = 1;
+  panX = panY = 0;
+  updateVideoView();
+}
+$('video-reset-view').onclick = viewport.ondblclick = resetView;
+viewport.onclick = () => {
+  if (videoMode && zoom === 1) $('play-btn').click();
+};
+viewport.onpointerdown = event => {
+  if (zoom === 1 || !event.isPrimary) return;
+  viewport.setPointerCapture(event.pointerId);
+  panStart = {x: event.clientX - panX, y: event.clientY - panY};
+};
+viewport.onpointermove = event => {
+  if (!panStart || !viewport.hasPointerCapture(event.pointerId)) return;
+  panX = event.clientX - panStart.x;
+  panY = event.clientY - panStart.y;
+  updateVideoView();
+};
+viewport.onlostpointercapture = () => { panStart = null; };
+
+function releaseVideo() {
+  switchMedia(false);
+  practiceVideo.onloadedmetadata = practiceVideo.onerror = null;
+  practiceVideo.removeAttribute('src');
+  practiceVideo.load();
+}
+function closeVideo() {
+  videoRequest++;
+  setImmersive(false);
+  if ($('video-stage').hidden) return;
+  releaseVideo();
+  $('video-stage').hidden = true;
+  $('open-video-btn').hidden = false;
+  mirrored = false;
+  resetView();
+}
+$('video-close').onclick = closeVideo;
+
+async function restoreAudio() {
+  if (track.audio_url) return true;
+  const url = track.source_url || track.canonical_url;
+  if (!url || busy) return false;
+  return Boolean(await analyze('url', {'Content-Type': 'application/json'}, JSON.stringify({url})));
+}
+async function openVideo(quality) {
+  if (!await restoreAudio()) return;
+  const version = ++videoRequest;
+  const local = track.has_video && track.source_type !== 'yt-dlp';
+  const status = $('video-status');
+  $('video-stage').hidden = false;
+  $('immersive-exit').hidden = true;
+  $('open-video-btn').hidden = true;
+  $('video-quality').hidden = local;
+  function showStatus(message, loading = false) {
+    status.textContent = message;
+    status.hidden = !message;
+    for (const button of $('video-quality').children) {
+      button.disabled = loading;
+      button.setAttribute('aria-pressed', button.dataset.quality === quality);
+    }
+  }
+  showStatus(local ? '正在加载视频…' : `正在加载 ${quality}P 视频流…`, true);
+  $('video-stage').scrollIntoView({block: 'nearest'});
+  try {
+    const url = local ? track.audio_url : (await request('/api/fetch-video', 'POST', {
+      url: track.source_url || track.canonical_url, quality
+    })).video_url;
+    if (version !== videoRequest) return;
+    releaseVideo();
+    practiceVideo.onerror = () => {
+      releaseVideo();
+      showStatus('无法播放此视频，请切换画质或关闭视频继续试听。');
+    };
+    practiceVideo.onloadedmetadata = () => {
+      if (!practiceVideo.videoWidth) return practiceVideo.onerror();
+      switchMedia(true);
+      showStatus('');
+    };
+    practiceVideo.src = url;
+  } catch (error) {
+    if (version !== videoRequest) return;
+    releaseVideo();
+    showStatus(error.message);
+  }
+}
+$('open-video-btn').onclick = () => openVideo('480');
+for (const button of $('video-quality').children) {
+  button.onclick = () => {
+    if (!videoMode || button.getAttribute('aria-pressed') !== 'true') openVideo(button.dataset.quality);
+  };
+}
+
+async function loadBookmarks(item) {
+  try {
+    const data = await request(`/api/library/${item.record_id}/bookmarks`);
+    item.bookmarks = data.bookmarks;
+    if (track === item) renderBookmarks();
+  } catch (error) {
+    if (track === item) $('bookmark-status').textContent = error.message;
+  }
+}
+function applyBookmark(bookmark) {
+  activeBookmark = bookmark;
+  loopA = bookmark.start_time;
+  loopB = bookmark.end_time;
+  loopEnabled = true;
+  seek(loopA);
+  updateLoop();
+}
+function renderBookmarks() {
+  const item = track;
+  $('bookmark-list').replaceChildren(...(item.bookmarks || []).map(bookmark => {
+    const chip = element('div', 'bookmark');
+    chip.dataset.id = bookmark.id;
+    const range = bookmark.start_bar && bookmark.end_bar ?
+      `第 ${bookmark.start_bar}–${bookmark.end_bar} 小节 · ` : '';
+    const jump = action('', async () => {
+      if (await restoreAudio()) applyBookmark(bookmark);
+    }, 'bookmark-jump');
+    jump.disabled = !(item.audio_url || item.source_url || item.canonical_url);
+    jump.append(element('strong', '', bookmark.label), element('span', '',
+      range + formatTime(bookmark.start_time) + '–' + formatTime(bookmark.end_time)));
+    if (bookmark.note) jump.append(element('span', 'bookmark-note', bookmark.note));
+    const remove = action('×', async () => {
+      remove.disabled = true;
+      try {
+        await request('/api/bookmarks/' + bookmark.id, 'DELETE');
+        item.bookmarks = item.bookmarks.filter(entry => entry.id !== bookmark.id);
+        if (item === track) chip.remove();
+      } catch (error) {
+        remove.disabled = false;
+        if (item === track) $('bookmark-status').textContent = error.message;
+      }
+    }, 'bookmark-delete');
+    remove.setAttribute('aria-label', '删除书签 ' + bookmark.label);
+    chip.append(jump, remove);
+    return chip;
+  }));
+}
+$('bookmark-form').onsubmit = async event => {
+  event.preventDefault();
+  const item = track;
+  const label = $('bm-label').value.trim();
+  const status = $('bookmark-status');
+  if (!label) {
+    status.textContent = '请输入段落名。';
+    return;
+  }
+  let start = loopA, end = loopB;
+  if (!hasLoop()) {
+    const anchor = snapToBar(activeMedia().currentTime, true);
+    start = anchor.time;
+    if (track.duration - start <= .1) start = barAnchors[anchor.barIndex - 1] ?? 0;
+    const index = barAnchors.indexOf(start);
+    end = (index >= 0 ? barAnchors[index + 4] : null) ?? clampTime(start + 16 * 60 / activeBpm);
+  }
+  const fields = {label, note: $('bm-note').value.trim(), start_time: start, end_time: end};
+  const a = barAnchors.indexOf(start), b = barAnchors.indexOf(end);
+  if (a >= 0 && b > a) {
+    fields.start_bar = a + 1;
+    fields.end_bar = b;
+  }
+  $('bm-save').disabled = true;
+  status.textContent = '';
+  try {
+    const data = await request(`/api/library/${item.record_id}/bookmarks`, 'POST', fields);
+    item.bookmarks = data.bookmarks;
+    if (item !== track) return;
+    $('bookmark-form').reset();
+    renderBookmarks();
+    applyBookmark(data.bookmark);
+  } catch (error) {
+    if (item === track) status.textContent = error.message;
+  } finally {
+    $('bm-save').disabled = false;
   }
 };
-audio.onloadedmetadata = draw;
 
 // Both views share the saved records. Session-only playback data stays separate.
 const views = [$('detector-tab'), $('library-tab')];
@@ -904,6 +1184,7 @@ async function refreshLibrary() {
     if (activeBpm !== saved.bpm) restoreTempo(saved.bpm);
   } else {
     stopPlayback();
+    closeVideo();
     sessions.delete(track.record_id);
     track = null;
     $('result-stage').hidden = true;
@@ -1331,7 +1612,9 @@ popover.onmouseenter = () => {
 popover.onmouseleave = deferClose;
 $('preview-close').onclick = closePreview;
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape') closePreview();
+  if (event.key !== 'Escape') return;
+  if (document.body.classList.contains('immersive-practice')) setImmersive(false);
+  else closePreview();
 });
 document.addEventListener('click', event => {
   if (!popover.contains(event.target)) closePreview();

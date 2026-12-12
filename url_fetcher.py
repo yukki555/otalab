@@ -25,6 +25,8 @@ from urllib import request
 
 ROOT = Path(__file__).resolve().parent
 MAX_BYTES = 50 * 1024 * 1024
+MAX_VIDEO_BYTES = 150 * 1024 * 1024
+VIDEO_QUALITIES = {"480": 480, "720": 720}
 FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 EXTENSIONS = {".mp3", ".wav", ".flac", ".m4a", ".ogg", ".opus", ".aac", ".mp4", ".webm"}
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -269,45 +271,56 @@ def _too_large(limit):
     return UrlFetchError(f"文件过大，单文件上限为 {limit / 1048576:g} MB。", 413)
 
 
-def _webpage(url, directory, limit, allow_private):
+def _webpage(url, directory, limit, allow_private, quality=None, timeout=60):
     binary = find_yt_dlp()
+    kind = "视频" if quality else "音频"
     if not binary:
-        raise UrlFetchError("该网址是网页链接，需要安装 yt-dlp 才能提取音频，或请改用音频直链 / 本地上传。", 422)
+        raise UrlFetchError(f"该网址是网页链接，需要安装 yt-dlp 才能提取{kind}，或请改用{kind}直链 / 本地上传。", 422)
     size = "50M" if limit == MAX_BYTES else str(limit)
+    if quality:
+        h = VIDEO_QUALITIES[quality]
+        selector = (f"bestvideo[height<={h}][vcodec^=avc1][filesize<=?{size}]+bestaudio[ext=m4a]/"
+                    f"bestvideo[height<={h}][filesize<=?{size}]+bestaudio/"
+                    f"best[height<={h}][filesize<=?{size}]/best[filesize<=?{size}]/best")
+        output, options = "video", ["--merge-output-format", "mp4"]
+    else:
+        selector = (f"bestaudio[abr<=96][filesize<=?{size}]/"
+                    f"worstaudio[abr>=48][filesize<=?{size}]/"
+                    f"worstaudio[filesize<=?{size}]/bestaudio[filesize<=?{size}]/bestaudio/best")
+        output, options = "track", ["--fixup", "never"]
     try:
         with _media_proxy(allow_private) as proxy:
             run = subprocess.run(
                 [binary, "--ignore-config", "--no-plugin-dirs", "--no-cache-dir",
-                 "--proxy", proxy, "--downloader", "native", "--fixup", "never",
+                 "--proxy", proxy, "--downloader", "native", *options,
                  "--no-playlist", "--no-warnings", "--max-filesize", size,
-                 "-f", (f"bestaudio[abr<=96][filesize<=?{size}]/"
-                        f"worstaudio[abr>=48][filesize<=?{size}]/"
-                        f"worstaudio[filesize<=?{size}]/"
-                        f"bestaudio[filesize<=?{size}]/bestaudio/best"),
-                 "--print-json",
-                 "-o", str(directory / "track.%(ext)s"), "--", url],
-                capture_output=True, timeout=60, text=True, encoding="utf-8", check=True,
+                 "-f", selector, "--print-json",
+                 "-o", str(directory / f"{output}.%(ext)s"), "--", url],
+                capture_output=True, timeout=timeout, text=True, encoding="utf-8", check=True,
                 env={**os.environ, "TMPDIR": str(directory), "PYTHONDONTWRITEBYTECODE": "1",
                      "NO_PROXY": "", "no_proxy": "",
                      **({"SSL_CERT_FILE": ca} if (ca := _ca_bundle()) else {})})
         info = json.loads(run.stdout.strip().splitlines()[-1])
-        files = [p for p in directory.glob("track.*")
+        files = [p for p in directory.glob(output + ".*")
                  if p.is_file() and not p.is_symlink() and p.suffix not in (".part", ".ytdl")]
         if not isinstance(info, dict) or len(files) != 1 or not files[0].stat().st_size:
             raise ValueError
     except subprocess.TimeoutExpired as exc:
-        raise UrlFetchError("网页音频提取超时，请稍后重试。", 504) from exc
+        raise UrlFetchError(f"网页{kind}提取超时，请稍后重试。", 504) from exc
     except (OSError, subprocess.CalledProcessError, ValueError, IndexError) as exc:
-        raise UrlFetchError("无法提取网页音频，可能需要登录、受地区限制或暂不支持该网站。请尝试音频直链或本地上传。", 422) from exc
+        raise UrlFetchError(f"无法提取网页{kind}，可能需要登录、受地区限制或暂不支持该网站。请尝试{kind}直链或本地上传。", 422) from exc
     path = files[0]
     if path.stat().st_size > limit:
         raise _too_large(limit)
+    if quality:
+        return FetchedAudio(path, str(info.get("title") or "网页视频"), url, "yt-dlp-video",
+                            mimetypes.guess_type(path.name)[0] or "video/mp4", directory)
     return FetchedAudio(path, str(info.get("title") or "网页音频"), url, "yt-dlp",
                         mimetypes.guess_type(path.name)[0] or "application/octet-stream", directory,
                         meta_artist=str(info.get("artist") or info.get("creator") or "").strip())
 
 
-def _download(url, directory, limit, timeout, allow_private):
+def _download(url, directory, limit, timeout, allow_private, quality):
     opener = request.build_opener(request.ProxyHandler({}), _Redirect(allow_private),
                                   _PublicHTTP(allow_private))
     start = time.monotonic()
@@ -318,16 +331,20 @@ def _download(url, directory, limit, timeout, allow_private):
     except HTTPError as exc:
         if req_ext not in EXTENSIONS and exc.code in (403, 405, 412, 429):
             exc.close()
-            return _webpage(url, directory, limit, allow_private)
+            return _webpage(url, directory, limit, allow_private, quality, timeout if quality else 60)
         raise
     with resp_cm as response:
         mime = response.headers.get_content_type().lower()
         name = unquote(urlsplit(response.url).path.rsplit("/", 1)[-1])
         ext = Path(name).suffix.lower()
-        if mime.startswith(("audio/", "video/")) or (mime == "application/octet-stream" and ext in EXTENSIONS):
+        if quality:
+            direct = mime.startswith("video/") or ext in (".mp4", ".webm")
+        else:
+            direct = mime.startswith(("audio/", "video/")) or (mime == "application/octet-stream" and ext in EXTENSIONS)
+        if direct:
             if int(response.headers.get("Content-Length", "0")) > limit:
                 raise _too_large(limit)
-            path = directory / ("track" + (ext if ext in EXTENSIONS else ".bin"))
+            path = directory / (("video" if quality else "track") + (ext if ext in EXTENSIONS else ".bin"))
             with path.open("wb") as out:
                 while chunk := response.read1(65536):
                     if time.monotonic() - start > timeout:
@@ -337,18 +354,29 @@ def _download(url, directory, limit, timeout, allow_private):
                     out.write(chunk)
             title = (response.headers.get_filename() or name).replace("\\", "/").split("/")[-1]
             title = "".join(c for c in title if c.isprintable()).strip() or "直链音频"
-            if mime == "application/octet-stream":
+            if mime == "application/octet-stream" or (quality and not mime.startswith("video/")):
                 mime = mimetypes.guess_type(path.name)[0] or mime
             return FetchedAudio(path, title, url, "direct", mime, directory)
-    return _webpage(url, directory, limit, allow_private)
+    return _webpage(url, directory, limit, allow_private, quality, timeout if quality else 60)
 
 
 def fetch_audio_from_url(url: str, *, max_bytes: int = MAX_BYTES, timeout: float = 45.0,
                          allow_private_for_tests: bool = False) -> FetchedAudio:
+    return _fetch(url, max_bytes, timeout, allow_private_for_tests, None)
+
+
+def fetch_video_from_url(url: str, *, quality: str = "480", max_bytes: int = MAX_VIDEO_BYTES,
+                         timeout: float = 90.0, allow_private_for_tests: bool = False) -> FetchedAudio:
+    if not isinstance(quality, str) or quality not in VIDEO_QUALITIES:
+        raise UrlFetchError("不支持的视频画质，仅支持 480P 或 720P。", 400)
+    return _fetch(url, max_bytes, timeout, allow_private_for_tests, quality)
+
+
+def _fetch(url, max_bytes, timeout, allow_private_for_tests, quality):
     url = validate_public_url(url, allow_private_for_tests=allow_private_for_tests)
-    directory = Path(tempfile.mkdtemp(prefix="bpm_url_", dir=ROOT))
+    directory = Path(tempfile.mkdtemp(prefix="bpm_video_" if quality else "bpm_url_", dir=ROOT))
     try:
-        return _download(url, directory, max_bytes, timeout, allow_private_for_tests)
+        return _download(url, directory, max_bytes, timeout, allow_private_for_tests, quality)
     except BaseException as exc:
         shutil.rmtree(directory, ignore_errors=True)
         if isinstance(exc, HTTPError):

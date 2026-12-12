@@ -18,7 +18,7 @@
     <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="4"/></symbol>
     <symbol id="reset" viewBox="0 0 24 24"><path d="M4 4v6h6M4 10a8.25 8.25 0 1 1 1 7"/></symbol>
   </svg>
-  <main>
+  <main class="shell">
     <header>
       <div class="brand">
         <div class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
@@ -33,7 +33,7 @@
 
     <div id="library-error" role="alert" hidden></div>
     <div id="detector-view" role="tabpanel" aria-labelledby="detector-tab">
-    <section class="panel input-panel" aria-label="音频输入">
+    <section class="panel input-panel" id="input-panel" aria-label="音频输入">
       <div role="tablist" aria-label="输入方式">
         <button id="url-tab" role="tab" aria-selected="true" aria-controls="url-panel"><svg><use href="#link"/></svg>输入网址</button>
         <button id="playlist-tab" role="tab" aria-selected="false" aria-controls="playlist-panel" tabindex="-1"><svg viewBox="0 0 24 24"><path d="M3 5h18M3 11h10M3 17h8M17 11v10m-5-5h10"/></svg>合集导入</button>
@@ -139,6 +139,30 @@
       </div>
       <div id="saved-info" hidden></div>
       <div id="playback">
+      <button id="immersive-exit" hidden>退出沉浸 (F / Esc)</button>
+      <section id="video-stage" aria-label="视频跟练" hidden>
+        <div class="video-toolbar wrap">
+          <strong>视频跟练</strong>
+          <div id="video-quality" class="segments" role="group" aria-label="视频画质">
+            <button data-quality="480" aria-pressed="true">480P</button>
+            <button data-quality="720" aria-pressed="false">720P</button>
+          </div>
+          <button id="video-mirror" aria-pressed="false" aria-keyshortcuts="M">镜像</button>
+          <div id="video-zoom" class="segments" role="group" aria-label="画面缩放">
+            <button data-zoom="1" aria-pressed="true">1×</button>
+            <button data-zoom="1.5" aria-pressed="false">1.5×</button>
+            <button data-zoom="2" aria-pressed="false">2×</button>
+            <button data-zoom="3" aria-pressed="false">3×</button>
+          </div>
+          <button id="video-reset-view">复原</button>
+          <button id="immersive-toggle" aria-pressed="false" aria-keyshortcuts="F">沉浸模式</button>
+          <button id="video-close">关闭视频</button>
+        </div>
+        <div id="video-viewport">
+          <video id="practice-video" playsinline preload="auto"></video>
+          <div id="video-status" role="status" hidden></div>
+        </div>
+      </section>
       <canvas id="waveform-canvas" role="slider" aria-label="播放进度" aria-valuemin="0" tabindex="0"></canvas>
       <audio id="audio" preload="metadata"></audio>
       <div class="controls">
@@ -170,6 +194,15 @@
           </div>
           <span id="practice-bpm" hidden></span>
         </div>
+        <div class="practice-row fine-controls">
+          <div id="step-controls" role="group" aria-label="逐拍与逐帧定位">
+            <button id="step-prev-beat" aria-keyshortcuts="ArrowLeft">« -1拍</button>
+            <button id="step-prev-frame" aria-keyshortcuts="Shift+ArrowLeft">‹ -1帧</button>
+            <button id="step-next-frame" aria-keyshortcuts="Shift+ArrowRight">+1帧 ›</button>
+            <button id="step-next-beat" aria-keyshortcuts="ArrowRight">+1拍 »</button>
+          </div>
+          <button id="open-video-btn" aria-controls="video-stage">开启视频跟练</button>
+        </div>
         <div class="practice-row">
           <button id="loop-set-a" aria-keyshortcuts="A">设 A 点</button>
           <button id="loop-set-b" aria-keyshortcuts="B">设 B 点</button>
@@ -183,6 +216,16 @@
             <small>快捷键 A/B/L/[ ]</small>
           </div>
         </div>
+        <section id="bookmarks-strip" aria-labelledby="bookmark-title">
+          <form id="bookmark-form" class="wrap">
+            <h2 id="bookmark-title">段落书签</h2>
+            <input id="bm-label" aria-label="段落名" placeholder="段落名（如：副歌 / 舞段）" required>
+            <input id="bm-note" aria-label="动作提示" placeholder="动作提示（可选）">
+            <button id="bm-save">保存当前区间</button>
+          </form>
+          <div id="bookmark-list" class="wrap"></div>
+          <p id="bookmark-status" role="status"></p>
+        </section>
       </section>
       </div>
     </section>

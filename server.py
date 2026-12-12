@@ -22,7 +22,7 @@ import webbrowser
 from bpm_engine import analyze_audio_file, AudioAnalysisError, check_beat_this, check_ffmpeg
 from library import LibraryStore, canonicalize_url
 from markers import export_markers_csv, export_markers_edl
-from url_fetcher import (FetchedAudio, fetch_audio_from_url, find_yt_dlp, resolve_playlist_urls,
+from url_fetcher import (FetchedAudio, fetch_audio_from_url, fetch_video_from_url, find_yt_dlp, resolve_playlist_urls,
                          MAX_BYTES, ROOT, UrlFetchError)
 
 STATIC = ROOT / "static"
@@ -30,7 +30,7 @@ MAX_CACHE = 2
 
 
 def cleanup_stale_temp_dirs(root=ROOT):
-    for prefix in ("bpm_url_", "bpm_upload_"):
+    for prefix in ("bpm_url_", "bpm_upload_", "bpm_video_"):
         for entry in root.glob(prefix + "*"):
             if entry.is_dir() and not entry.is_symlink():
                 shutil.rmtree(entry, ignore_errors=True)
@@ -68,8 +68,10 @@ class AudioCache:
 
 
 CACHE = AudioCache()
+VIDEO_CACHE = AudioCache(max_entries=2)
 LIBRARY = LibraryStore()
 atexit.register(CACHE.clear)
+atexit.register(VIDEO_CACHE.clear)
 
 
 def _analyze_and_save(audio, title=""):
@@ -169,7 +171,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise UrlFetchError("仅允许本地页面访问。", 403)
             request = urlsplit(self.path)
             path = unquote(request.path)
-            if path.startswith(("/api/library", "/api/aliases")):
+            if path.startswith(("/api/library", "/api/aliases", "/api/bookmarks/")):
                 self._library(path, parse_qs(request.query))
             elif self.command == "GET":
                 self._get(path)
@@ -217,6 +219,37 @@ class Handler(BaseHTTPRequestHandler):
             self._headers(200, mime + "; charset=utf-8", len(payload),
                           **{"Content-Disposition": f'attachment; filename="tempopulse-library.{fmt}"'})
             return self.wfile.write(payload)
+        fields = ("label", "start_time", "end_time", "start_bar", "end_bar", "note")
+        sections = re.fullmatch(r"/api/library/([0-9]+)/bookmarks", path)
+        if sections and method in ("GET", "POST"):
+            track_id = int(sections[1])
+            if method == "GET":
+                bookmarks = LIBRARY.list_bookmarks(track_id)
+                if not bookmarks and LIBRARY.get_track_markers_data(track_id) is None:
+                    raise UrlFetchError("曲目不存在。", 404)
+                return self._json({"bookmarks": bookmarks})
+            data = self._library_body(*fields)
+            if not {"label", "start_time", "end_time"} <= data.keys():
+                raise ValueError
+            try:
+                bookmark = LIBRARY.add_bookmark(track_id, **data)
+            except KeyError:
+                raise UrlFetchError("曲目不存在。", 404)
+            return self._json({"bookmark": bookmark, "bookmarks": LIBRARY.list_bookmarks(track_id)}, 201)
+        section = re.fullmatch(r"/api/bookmarks/([0-9]+)", path)
+        if section and method in ("PATCH", "DELETE"):
+            bookmark_id = int(section[1])
+            if method == "DELETE":
+                if LIBRARY.delete_bookmark(bookmark_id):
+                    return self._json({"deleted": 1})
+            else:
+                data = self._library_body(*fields)
+                if not data:
+                    raise ValueError
+                bookmark = LIBRARY.update_bookmark(bookmark_id, **data)
+                if bookmark:
+                    return self._json({"bookmark": bookmark})
+            raise UrlFetchError("书签不存在。", 404)
         markers = re.fullmatch(r"/api/library/([0-9]+)/markers", path)
         if markers and method == "GET":
             track_id = int(markers[1])
@@ -278,7 +311,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "ffmpeg": check_ffmpeg(),
                                "yt_dlp": find_yt_dlp() is not None, "beat_this": check_beat_this()})
         if path.startswith("/api/audio/"):
-            return self._audio(path.removeprefix("/api/audio/"))
+            return self._media(CACHE, path.removeprefix("/api/audio/"))
+        if path.startswith("/api/video/"):
+            return self._media(VIDEO_CACHE, path.removeprefix("/api/video/"))
         if path == "/" or path.startswith("/static/"):
             name = "index.html" if path == "/" else path.removeprefix("/static/")
             file = (STATIC / name).resolve()
@@ -289,8 +324,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.wfile.write(content)
         raise UrlFetchError("未找到资源。", 404)
 
-    def _audio(self, token):
-        stream, mime = CACHE.open(token)
+    def _media(self, cache, token):
+        stream, mime = cache.open(token)
         with stream:
             size = stream.seek(0, 2)
             start, end = 0, size - 1
@@ -365,6 +400,18 @@ class Handler(BaseHTTPRequestHandler):
             raise
 
     def _post(self, path):
+        if path == "/api/fetch-video":
+            data = self._library_body("url", "quality")
+            quality = data.get("quality", "480")
+            video = fetch_video_from_url(data.get("url"), quality=quality)
+            try:
+                size = video.file_path.stat().st_size
+                token = VIDEO_CACHE.add(video)
+            except BaseException:
+                shutil.rmtree(video.temp_dir, ignore_errors=True)
+                raise
+            return self._json({"video_url": "/api/video/" + token, "quality": quality,
+                               "title": video.title, "size_bytes": size})
         if path == "/api/playlist/resolve":
             data = self._library_body("url", "limit")
             limit = data.get("limit", 30)
@@ -405,7 +452,8 @@ class Handler(BaseHTTPRequestHandler):
         result.update(title=audio.title, source_type=audio.source_type,
                       source_url=audio.source_url, audio_url="/api/audio/" + token,
                       record_id=saved["id"], canonical_url=saved["canonical_url"],
-                      artist=saved["artist"], tags=saved["tags"])
+                      artist=saved["artist"], tags=saved["tags"],
+                      bookmarks=LIBRARY.list_bookmarks(saved["id"]), has_video=audio.content_type.startswith("video/"))
         self._json(result)
 
 

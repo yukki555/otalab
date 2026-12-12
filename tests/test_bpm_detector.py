@@ -1002,3 +1002,121 @@ def test_cli_playlist_and_markers(capsys, folder, monkeypatch):
     schema = cli_json(capsys, "schema")
     assert {"import-playlist", "markers"} <= schema["commands"].keys()
     assert {"musical_key", "camelot", "key_confidence"} <= schema["types"]["track"].keys()
+
+
+def test_full_analysis_and_safety_limit(folder, monkeypatch):
+    path = folder / "live.wav"
+    path.write_bytes(clicks(120, 318.67))
+
+    def tracker(pcm, sr):
+        beats = np.arange(.2, len(pcm) / sr, .5)
+        return beats, beats[::4]
+
+    monkeypatch.setattr(bpm_engine, "_get_beat_this_tracker", lambda: tracker)
+    result = analyze_audio_file(path)
+    assert result.analyzed_duration == 318.67
+    assert result.beats[-1] > 318 and result.downbeats[-1] > 316
+    assert len(result.waveform) == 240 and result.waveform[-1] > 0
+    assert analyze_audio_file(path, max_analyze_seconds=250).analyzed_duration == 250
+    monkeypatch.setattr(bpm_engine, "MAX_FULL_SECONDS", 12.0)
+    assert analyze_audio_file(path).analyzed_duration == 12
+
+
+def test_fetch_video(url, folder, monkeypatch):
+    with pytest.raises(fetcher.UrlFetchError, match="480P"):
+        fetcher.fetch_video_from_url(url, quality="1080")
+    with pytest.raises(fetcher.UrlFetchError, match="公网"):
+        fetcher.fetch_video_from_url(url + "/song.mp4")
+    with pytest.raises(fetcher.UrlFetchError) as error:
+        fetcher.fetch_video_from_url(url + "/song.mp4", max_bytes=10, allow_private_for_tests=True)
+    assert error.value.status_code == 413 and not list(folder.iterdir())
+
+    def run(args, **kwargs):
+        assert "--fixup" not in args and "--no-playlist" in args
+        assert args[args.index("--merge-output-format") + 1] == "mp4"
+        assert "height<=720" in args[args.index("-f") + 1]
+        assert args[args.index("--proxy") + 1] == "socks5h://127.0.0.1:1234"
+        assert kwargs["timeout"] == 90
+        output = Path(args[args.index("-o") + 1].replace("%(ext)s", "mp4"))
+        output.write_bytes(b"video")
+        output.with_suffix(".part").touch()
+        return subprocess.CompletedProcess(args, 0, '{"title":"舞台"}')
+
+    monkeypatch.setattr(fetcher, "find_yt_dlp", lambda: "yt-dlp")
+    monkeypatch.setattr(fetcher, "_media_proxy", lambda _: nullcontext("socks5h://127.0.0.1:1234"))
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(fetcher.UrlFetchError) as error:
+        fetcher.fetch_video_from_url(url + "/page", quality="720", max_bytes=4, allow_private_for_tests=True)
+    assert error.value.status_code == 413 and not list(folder.iterdir())
+    video = fetcher.fetch_video_from_url(url + "/page", quality="720", allow_private_for_tests=True)
+    assert (video.title, video.source_type, video.content_type) == ("舞台", "yt-dlp-video", "video/mp4")
+    assert video.file_path.name == "video.mp4" and video.temp_dir.name.startswith("bpm_video_")
+    server.cleanup_stale_temp_dirs(folder)
+    assert not video.temp_dir.exists()
+
+
+def test_video_api(api, url, monkeypatch):
+    assert server.VIDEO_CACHE is not server.CACHE and server.VIDEO_CACHE.max_entries == 2
+    monkeypatch.setattr(server, "VIDEO_CACHE", server.AudioCache(max_entries=2))
+    monkeypatch.setattr(server, "fetch_video_from_url", lambda source, quality:
+                        fetcher.fetch_video_from_url(source, quality=quality, allow_private_for_tests=True))
+    source = url + "/song.mp4"
+    assert api("/api/fetch-video", json.dumps(dict(url=source, quality="360")))[0] == 400
+    status, result, _ = api("/api/fetch-video", json.dumps(dict(url=source)))
+    assert status == 200 and result["quality"] == "480" and result["size_bytes"] == len(AUDIO)
+    path = result["video_url"]
+    assert path.startswith("/api/video/")
+    status, data, headers = api(path, headers={"Range": "bytes=3-12"})
+    assert status == 206 and data == AUDIO[3:13] and headers["Content-Type"] == "video/mp4"
+    assert headers["Content-Range"] == f"bytes 3-12/{len(AUDIO)}"
+    assert api(path, headers={"Range": "bytes=99999999-"})[0] == 416
+    server.VIDEO_CACHE.clear()
+    assert api(path)[0] == 404
+    upload = api("/api/analyze-upload", AUDIO, {"Content-Type": "video/mp4"})[1]
+    assert upload["has_video"] and upload["bookmarks"] == []
+
+
+def test_bookmark_api(api, url, monkeypatch):
+    monkeypatch.setattr(server, "fetch_audio_from_url",
+                        lambda source: fetcher.fetch_audio_from_url(source, allow_private_for_tests=True))
+    body = json.dumps({"url": url + "/song.wav"})
+    result = api("/api/analyze-url", body)[1]
+    assert result["bookmarks"] == [] and not result["has_video"]
+    path = f"/api/library/{result['record_id']}/bookmarks"
+    fields = dict(label="副歌", start_time=2.12, end_time=9.87, start_bar=2, end_bar=5, note="右手先起拍")
+    assert api("/api/library/999/bookmarks")[0] == 404
+    assert api("/api/library/999/bookmarks", json.dumps(fields))[0] == 404
+    for invalid in (dict(label=" "), dict(start_time=-1), dict(end_time=2.12), dict(start_time=True),
+                    dict(end_time=float("inf")), dict(note=1), dict(start_bar=1.5), dict(bad=1)):
+        assert api(path, json.dumps(fields | invalid))[0] == 400
+    status, saved, _ = api(path, json.dumps(fields))
+    bookmark = saved["bookmark"]
+    assert status == 201 and saved["bookmarks"] == [bookmark] and fields.items() <= bookmark.items()
+    assert api("/api/analyze-url", body)[1]["bookmarks"] == [bookmark]
+    item = f"/api/bookmarks/{bookmark['id']}"
+    assert api(item, '{"end_time":1}', method="PATCH")[0] == 400
+    status, updated, _ = api(item, '{"note":"new"}', method="PATCH")
+    assert status == 200 and updated["bookmark"]["note"] == "new"
+    assert api(path)[1]["bookmarks"] == [updated["bookmark"]]
+    assert api(item, method="DELETE")[:2] == (200, {"deleted": 1})
+    assert api(item, method="DELETE")[0] == api(item, '{"note":"x"}', method="PATCH")[0] == 404
+
+
+def test_bookmark_cli_and_cascade(folder, capsys):
+    schema = cli_json(capsys, "schema")["commands"]
+    assert {"bookmark add", "bookmark list", "bookmark delete"} <= schema.keys()
+    assert schema["analyze"]["arguments"]["--max-seconds"]["default"] is None
+    db = folder / "library.db"
+    store = LibraryStore(db)
+    track = store.upsert_from_analysis({"bpm": 120}, title="live")["id"]
+    args = ("--db", db, "bookmark")
+    bookmark = cli_json(capsys, *args, "add", track, "--label", "副歌", "--start", 8, "--end", 16,
+                        "--start-bar", 5, "--end-bar", 8, "--note", "右手先起拍")["bookmark"]
+    first = store.add_bookmark(track, label="前奏", start_time=0, end_time=8)
+    assert cli_json(capsys, *args, "list", track)["bookmarks"] == [first, bookmark]
+    assert cli_json(capsys, *args, "delete", bookmark["id"])["deleted"] == 1
+    cli_json(capsys, *args, "delete", bookmark["id"], code=5)
+    store.delete_tracks([track])
+    assert store.list_bookmarks(track) == []
+    with pytest.raises(KeyError):
+        store.add_bookmark(track, label="前奏", start_time=0, end_time=8)

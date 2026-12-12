@@ -155,6 +155,19 @@ def _track(row):
     return item
 
 
+def _bookmark_fields(label, start_time, end_time, start_bar, end_bar, note):
+    label = _text(label)
+    if (not label or any(type(t) not in (int, float) or not math.isfinite(t)
+                         for t in (start_time, end_time)) or not 0 <= start_time < end_time):
+        raise ValueError("请输入段落名和有效的起止时间。")
+    for bar in (start_bar, end_bar):
+        if bar is not None and (type(bar) is not int or not 0 < bar < 2**63):
+            raise ValueError("小节编号应为正整数。")
+    if start_bar and end_bar and start_bar > end_bar:
+        raise ValueError("结束小节不能早于起始小节。")
+    return label, start_time, end_time, start_bar, end_bar, _text(note)
+
+
 def _aliases(db):
     return {row["alias"].casefold(): row["canonical_artist"]
             for row in db.execute("SELECT * FROM artist_aliases")}
@@ -197,6 +210,18 @@ class LibraryStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS bookmarks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+                    label TEXT NOT NULL,
+                    start_time REAL NOT NULL,
+                    end_time REAL NOT NULL,
+                    start_bar INTEGER,
+                    end_bar INTEGER,
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS artist_aliases (
                     alias TEXT PRIMARY KEY COLLATE NOCASE,
                     canonical_artist TEXT NOT NULL,
@@ -221,6 +246,7 @@ class LibraryStore:
         # Each HTTP thread owns its connection. Lock before read-modify-write operations.
         with closing(sqlite3.connect(self.path)) as db, db:
             db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys = ON")
             if write:
                 db.execute("BEGIN IMMEDIATE")
             yield db
@@ -290,6 +316,39 @@ class LibraryStore:
             if not fields:
                 raise ValueError("Missing edits")
             return self._update(db, track_id, fields)
+
+    def list_bookmarks(self, track_id: int) -> list[dict]:
+        with self._connection() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT * FROM bookmarks WHERE track_id = ? ORDER BY start_time, id", (track_id,))]
+
+    def add_bookmark(self, track_id: int, *, label: str, start_time: float, end_time: float,
+                     start_bar: int | None = None, end_bar: int | None = None, note: str = "") -> dict:
+        with self._connection(write=True) as db:
+            if not db.execute("SELECT 1 FROM tracks WHERE id = ?", (track_id,)).fetchone():
+                raise KeyError(track_id)
+            fields = _bookmark_fields(label, start_time, end_time, start_bar, end_bar, note)
+            now = _now()
+            return dict(db.execute("""INSERT INTO bookmarks
+                (track_id, label, start_time, end_time, start_bar, end_bar, note, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *""", (track_id, *fields, now, now)).fetchone())
+
+    def update_bookmark(self, bookmark_id: int, *, label=None, start_time=None, end_time=None,
+                        start_bar=None, end_bar=None, note=None) -> dict | None:
+        with self._connection(write=True) as db:
+            row = db.execute("SELECT * FROM bookmarks WHERE id = ?", (bookmark_id,)).fetchone()
+            if not row:
+                return None
+            edits = dict(label=label, start_time=start_time, end_time=end_time,
+                         start_bar=start_bar, end_bar=end_bar, note=note)
+            fields = _bookmark_fields(**{k: row[k] if v is None else v for k, v in edits.items()})
+            return dict(db.execute("""UPDATE bookmarks SET label=?, start_time=?, end_time=?,
+                start_bar=?, end_bar=?, note=?, updated_at=? WHERE id=? RETURNING *""",
+                (*fields, _now(), bookmark_id)).fetchone())
+
+    def delete_bookmark(self, bookmark_id: int) -> int:
+        with self._connection(write=True) as db:
+            return db.execute("DELETE FROM bookmarks WHERE id = ?", (bookmark_id,)).rowcount
 
     def find_by_canonical_url(self, canonical_url: str) -> dict | None:
         with self._connection() as db:

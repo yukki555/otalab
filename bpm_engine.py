@@ -10,6 +10,7 @@ import threading
 import numpy as np
 
 SR = 22050
+MAX_FULL_SECONDS = 1800.0
 FFT = 2048
 HOP = 256
 ENV_SR = SR / HOP
@@ -69,7 +70,7 @@ def _get_beat_this_tracker():
         return _tracker
 
 
-def _decode(path, limit):
+def _decode(path, limit: float | None):
     # Accept local media containers only. Playlists could reference other files or URLs.
     source = ["-protocol_whitelist", "file,pipe", "-format_whitelist",
               "wav,mp3,flac,ogg,aac,mov,matroska,webm,aiff,asf,ape,ac3,amr,caf,flv,mpeg,mpegts,wv",
@@ -83,18 +84,21 @@ def _decode(path, limit):
             duration = float(probe.stdout)
         except (ValueError, OSError, subprocess.SubprocessError):
             pass
+    # Bound the PCM pipe even when ffprobe has no reliable duration.
+    samples = int((MAX_FULL_SECONDS if limit is None else limit) * SR)
+    trim = ["-af", f"aresample={SR},atrim=end_sample={samples}"] if limit is None else ["-t", str(limit)]
     try:
         data = subprocess.run(
             ["ffmpeg", "-v", "error", *source, "-vn", "-ac", "1", "-ar", str(SR),
-             "-f", "f32le", "-t", str(limit), "pipe:1"],
-            capture_output=True, timeout=45, check=True)
+             "-f", "f32le", *trim, "pipe:1"],
+            capture_output=True, timeout=120 if limit is None else 45, check=True)
     except FileNotFoundError as exc:
         raise AudioAnalysisError("找不到 ffmpeg，请安装后重试。") from exc
     except subprocess.TimeoutExpired as exc:
         raise AudioAnalysisError("音频解码超时，请尝试其他文件。") from exc
     except (OSError, subprocess.CalledProcessError) as exc:
         raise AudioAnalysisError("无法解码音频，请检查文件格式或内容。") from exc
-    pcm = np.frombuffer(data.stdout, dtype="<f4")[:int(limit * SR)]
+    pcm = np.frombuffer(data.stdout, dtype="<f4")[:samples]
     if pcm.size < 3 * SR:
         raise AudioAnalysisError("音频太短，请提供至少 3 秒的音频。")
     if not np.isfinite(pcm).all() or np.sqrt(np.mean(pcm ** 2, dtype=float)) < 1e-4:
@@ -377,12 +381,12 @@ def _marking(bpm):
 def analyze_audio_file(
     path: str | Path,
     *,
-    max_analyze_seconds: float = 240.0,
+    max_analyze_seconds: float | None = None,
     backend: str = "auto",
 ) -> AnalysisResult:
     if backend not in ("auto", "dsp", "beat_this"):
         raise AudioAnalysisError("不支持的节拍分析引擎。")
-    pcm, duration = _decode(path, min(240.0, max_analyze_seconds))
+    pcm, duration = _decode(path, max_analyze_seconds)
     analyzed_duration = pcm.size / SR
     peaks = np.maximum.reduceat(np.abs(pcm), np.arange(240) * pcm.size // 240)
     waveform = (peaks.astype(float) / peaks.max()).round(3).tolist()

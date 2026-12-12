@@ -9,14 +9,19 @@
 ## 测速与核对
 
 - **输入网址**。粘贴公开的 HTTP/HTTPS 音视频直链（MP3、WAV、FLAC、M4A、OGG、MP4、WebM 等），或 B 站、YouTube、SoundCloud 等网页，点击「检测 BPM」。网页能否解析取决于 yt-dlp 的站点支持、登录要求和地区限制。只下载有权使用的内容。
-- **本地音频**。选择或拖入文件即可在本机分析。单个文件上限为 50 MiB。计算节拍和波形时最多读取前 240 秒，较长音频仍可完整试听。浏览器支持的播放格式可能少于 ffmpeg 可分析的格式。
+- **本地音频**。选择或拖入文件即可在本机分析。单个文件上限为 50 MiB。默认分析全曲，超过 30 分钟时只分析前 1800 秒。波形仍为 240 点，覆盖实际分析的时间段。浏览器支持的播放格式可能少于 ffmpeg 可分析的格式。
 - **调性与 Camelot**。两种引擎都用 NumPy 计算十二音级色度，并与 Temperley 大调、小调模板比较。结果包含 `musical_key`、`camelot` 和独立的 `key_confidence`（0 到 1），例如 `F# Major · 2B`。纯打击乐、转调或和声很弱的片段可能不准，无法判断时调性和编号为空。
 - **核对节拍**。播放后打开「节拍器核对」，点击或拖动波形跳转。Beat This! 在原始 BPM 下按检测到的时间逐拍画线和发声，小节首拍的线更高、更亮，提示音更高。最后一个检测到的节拍之后不再补拍。DSP 或切换到其他速度时使用等间距网格。切换候选速度、半速或倍速不会改变歌曲播放速度，可用 ±20 ms 同步调整网格和点击声。
 - **手动打拍**。切换到该页后随音乐点击拍板或按空格键。「重置」清除计数和速度。
 
 ## 练习台
 
-有可试听音频时，波形下方会显示练习台。
+有可试听音频时，波形下方会显示练习台。旧曲目若曾只分析前 240 秒，请先重测以更新整曲节拍和导出标记。
+
+- **视频跟练**。在结果页点「开启视频跟练」才会请求网页视频，默认选 480P，可切换 720P。优先选择 H.264 和 AAC 并合并为 MP4，实际清晰度和可播放性取决于站点提供的格式。已上传的视频和已缓存的视频直链直接使用原画质。视频加载完成后接管声音、画面和播放进度，关闭后音频从同一位置继续。下载失败时仍可使用音频。
+- **画面与沉浸**。按 `M` 镜像，选择 1×、1.5×、2× 或 3×。放大后拖动画面，双击或点「复原」恢复原大小和位置。原大小下单击画面可播放或暂停。按 `F` 进入或退出沉浸模式，按 `Esc` 也可退出。
+- **精细定位**。空格键播放或暂停，在手动打拍页仍用于打拍。`←` 和 `→` 暂停并定位到相邻节拍，没有实测节拍时按当前 BPM 移动一拍。按住 `Shift` 再按方向键，每次移动 1/30 秒。这个步长固定，实际显示帧取决于源视频的帧率和浏览器解码。
+- **段落书签**。输入段落名和可选动作提示，点「保存当前区间」。未设好 A–B 时会吸附到播放位置附近的小节首拍并取四小节，到曲尾截断。点书签可按原始秒数恢复循环，点 × 删除书签。书签与曲目一起存入 SQLite，同一网址重测会自动载入，删除曲目也会删除关联书签。刷新后可在「最近检测」查看，网址曲目可点书签重新加载音频。本地文件重新上传会生成独立记录。
 
 - **保调变速**。从 0.5×、0.75×、0.9×、1.0×、1.1×、1.25× 中选择播放速度。浏览器会尽量保持原调，节拍器和指示灯跟随播放速度。比如检测结果为 120 BPM，选 0.75× 时练习速度为 90 BPM，检测读数和曲库记录保持不变。点 1.0× 或换歌可恢复原速。
 - **分段循环**。在波形上定位到起点和终点，依次点「设 A 点」「设 B 点」即可循环。只设 B 点时会往前取四小节，开头不足四小节时从零开始。默认吸附到最近的小节首拍，缺少足够的神经网络首拍或改用其他 BPM 时，按每四拍一小节计算。拖动波形上的 A、B 竖线可调整范围，关闭「小节吸附」可精细定位。
@@ -36,7 +41,7 @@
 - **核对和修改**。在结果页修改艺人、增删标签或切换候选速度与倍率时自动保存。曲库中可按艺人、速度区间、标签筛选，搜索标题、艺人和标签，按时间或 BPM 排序。点击「编辑」修改单曲，勾选多首后可批量改艺人、加标签或删除。多个标签用逗号分隔。
 - **本地规则**。系统按标题、网页艺人信息、平台和 BPM 自动分类。在「艺人别名规则」添加如 `イコラブ → =LOVE` 的映射，再点「重应用到曲库」即可归并已有曲目。重测保留手动设置的 BPM、艺人和标签。重应用也会归并命中别名的手动艺人。修改 BPM 只在标签仍由系统管理时刷新速度标签。默认使用 `library.py` 的 `LocalRuleEnricher`，可通过 `LibraryStore(enricher=...)` 接入其他 `TagEnricher`。当前没有调用 AI 服务。
 - **预览和试听**。悬停在 B 站 BV、YouTube 或 MP4/WebM 直链上，或点击「预览」，可静音预览。按 Esc、点击外部或关闭按钮停止。预览会连接第三方播放器或媒体站点，播放受网络、浏览器自动播放策略和站点嵌入权限影响。网址曲目可点「试听/重测」重新获取音频。
-- **存储与导出**。曲库仅存元数据，不存音视频文件。分析与试听沿用项目目录中的临时文件，服务最多缓存 2 首，淘汰或正常退出时清理。缓存失效后，本地文件需重新上传。CSV（UTF-8 BOM）和 JSON 导出包含全部曲目。数据库和 JSON 包含原始网址，分享前请检查网址参数中是否有敏感信息。
+- **存储与导出**。曲库仅存元数据，不存音视频文件。分析与试听沿用项目目录中的临时文件，音频和按需下载的视频各自最多缓存 2 项，淘汰、正常退出或下次启动时清理。网页视频上限为 150 MiB，上传和音频下载上限仍为 50 MiB。缓存失效后，本地文件需重新上传。CSV（UTF-8 BOM）和 JSON 导出包含全部曲目。数据库和 JSON 包含原始网址，分享前请检查网址参数中是否有敏感信息。
 
 首次打开旧库时会自动补齐调性和节拍字段，保留已有记录。搜索框支持调性和 Camelot 编号，例如 `A Minor` 或 `8A`。曲库列表及 CSV、JSON 导出包含调性、编号、调性置信度和拍数，完整节拍时间保存在 SQLite 中。旧记录重测后才有调性数据。
 
@@ -64,6 +69,9 @@
 printf '%s\n' a.wav b.wav | ./tempopulse batch-analyze --stdin --format json --no-save
 ./tempopulse library list -q Live --bpm-min 130 --sort bpm_desc --limit 10 --format table
 ./tempopulse library get 1
+./tempopulse bookmark add 1 --label 副歌 --start 41 --end 46 --start-bar 16 --end-bar 19 --note 右手先起拍
+./tempopulse bookmark list 1
+./tempopulse bookmark delete 3
 ./tempopulse library update 1 --bpm 165 --add-tag Live --remove-tag MV
 ./tempopulse library export --format csv --output tracks.csv
 ./tempopulse alias set イコラブ '=LOVE'
@@ -71,7 +79,7 @@ printf '%s\n' a.wav b.wav | ./tempopulse batch-analyze --stdin --format json --n
 ./tempopulse alias reapply
 ```
 
-- `schema` 列出参数、默认值、输出结构和可用依赖。分析默认使用 `auto` 并保存。结果含 `beat_count` 和 `downbeat_count`，按需加 `--include-waveform` 或 `--include-beats`。离线分类 `enrich` 和分析的 `--no-save` 仅读取已有别名，不建库、不写库。
+- `schema` 列出参数、默认值、输出结构和可用依赖。分析默认使用 `auto` 并保存。省略 `--max-seconds` 时分析整曲（默认保护上限 1800 秒），传入正数可指定分析时长。结果含 `beat_count` 和 `downbeat_count`，按需加 `--include-waveform` 或 `--include-beats`。离线分类 `enrich` 和分析的 `--no-save` 仅读取已有别名，不建库、不写库。
 - 批处理依次读取位置参数、文件和标准输入，跳过空行和以 `#` 开头的行。默认逐条刷新 NDJSON，单项失败仍继续。`--format json` 返回汇总和全部结果。全部成功退出 0，任一项失败退出 1。
 - `import-playlist` 默认解析 20 项，`--limit` 限定在 1 至 50。用 `--dry-run` 只预览，默认输出 JSON，不下载音频、不写曲库。正式导入默认逐条输出 NDJSON，支持 `--format json`、`--backend` 与 `--max-seconds`。默认 `--skip-existing`，加 `--no-skip-existing` 重测。
 - `markers <id>` 默认输出 CSV，可加 `--format edl`。省略 `--output` 时直接向 stdout 写出标记文本，指定文件时输出含路径和字节数的 JSON。
@@ -86,6 +94,12 @@ printf '%s\n' a.wav b.wav | ./tempopulse batch-analyze --stdin --format json --n
 | `POST /api/analyze-url` | 发送 JSON `{"url":"https://example.org/song.mp3"}`。拒绝内网和回环地址。 |
 | `POST /api/analyze-upload` | 发送原始音频，可用 `X-Filename` 传 URL 编码的文件名，或使用表单字段 `file`。 |
 | `GET /api/audio/<token>` | 读取缓存音频，支持单段字节 Range 请求。 |
+| `POST /api/fetch-video` | 发送 `{"url":"https://example.org/video","quality":"480"}`。`quality` 可省略或传字符串 `480`、`720`，返回 `video_url`、`quality`、`title` 和 `size_bytes`。 |
+| `GET /api/video/<token>` | 读取视频，支持单段字节 Range，部分响应为 HTTP 206。 |
+| `GET /api/library/<id>/bookmarks` | 返回按起点和 ID 升序排列的 `bookmarks`。 |
+| `POST /api/library/<id>/bookmarks` | 提交 `{"label":"副歌","start_time":41,"end_time":46,"note":"右手先起拍"}`，时间单位为秒。`note`、`start_bar`、`end_bar` 可选。HTTP 201 返回 `bookmark` 和 `bookmarks`。 |
+| `PATCH /api/bookmarks/<bookmark_id>` | 提交要修改的字段，返回 `bookmark`。 |
+| `DELETE /api/bookmarks/<bookmark_id>` | 删除成功返回 `{"deleted":1}`，不存在时返回 HTTP 404。 |
 | `POST /api/playlist/resolve` | 发送 `{"url":"https://www.youtube.com/playlist?list=PLAYLIST_ID","limit":30}`。返回合集名称和带 `canonical_url`、`already_in_library`、`record_id`、`bpm` 的预览列表。 |
 | `POST /api/playlist/import` | 发送 `{"items":[{"url":"https://example.org/song.mp3","title":"Song"}],"skip_existing":true}`，每批 1 至 50 首。HTTP 202 返回 `job_id`、`status` 和 `total`。 |
 | `GET /api/jobs/<job_id>` | 轮询 `status`，从 `running` 到 `done`，含当前曲名、已处理数、成功、跳过、失败数和逐项结果。最多保留 8 个任务。 |
@@ -99,7 +113,7 @@ printf '%s\n' a.wav b.wav | ./tempopulse batch-analyze --stdin --format json --n
 | `DELETE /api/aliases/<alias>` | 删除 URL 编码的别名。 |
 | `POST /api/aliases/reapply` | 重新应用规则，返回实际更新的曲目数 `updated`。 |
 
-分析成功返回 BPM、置信度、候选速度、时长、首拍偏移、240 点波形、标题、来源、`audio_url`、`record_id`、`canonical_url`、`artist` 和 `tags`。分析响应的 `bpm` 是本次检测值，曲库同时保留 `detected_bpm` 和可编辑的 `bpm`。错误返回相应 HTTP 状态码和 `{"error":"中文提示"}`。
+分析成功返回 BPM、置信度、候选速度、时长、首拍偏移、240 点波形、标题、来源、`audio_url`、`record_id`、`canonical_url`、`artist`、`tags`、`bookmarks` 和 `has_video`。分析响应的 `bpm` 是本次检测值，曲库同时保留 `detected_bpm` 和可编辑的 `bpm`。错误返回相应 HTTP 状态码和 `{"error":"中文提示"}`。
 
 分析结果还包含 `engine`（`beat_this` 或 `dsp`）、`beats`（节拍时间）和 `downbeats`（小节首拍时间）。时间戳以音频起点为零，单位为秒。DSP 的两个时间数组均为空。Python 调用 `analyze_audio_file(path, backend="auto")` 时可改用 `"dsp"` 跳过模型，或用 `"beat_this"` 在模型不可用或推理异常时抛出 `AudioAnalysisError`。检测到的有效拍间隔不足时仍会回退到 DSP。
 
@@ -112,11 +126,3 @@ bash -n start.sh
 ```
 
 测试使用合成音频、模拟的神经网络输出、临时本地 HTTP 服务和模拟的 yt-dlp 输出，无需加载 PyTorch 或下载模型。若运行环境禁止监听回环端口，HTTP 测试使用进程内套接字对传输相同请求，不验证 TCP 监听。
-
-## 后续聚焦方向（练舞 / 扒歌）
-
-本项目收敛聚焦为**面向练舞与扒歌的音视频同步练习台**，后续仅围绕真实练舞/扒歌痛点做深做透：
-- **音视频帧级同步练习**：将低码率画面直接接入练习台，与变速不变调（0.5×–1.25×）、小节吸附 A-B 循环和 4 拍预备拍严格同步；
-- **练舞核心视觉辅助**：一键画面**左右镜像翻转**（镜面跟跳）、局部画面**缩放与焦点框选**（放大直拍脚步/手部动作）；
-- **段落书签（Section Bookmarks）**：在波形与时间轴上标记主歌/副歌/间奏舞段，支持一键跳段与重复循环。
-

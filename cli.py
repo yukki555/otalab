@@ -76,7 +76,8 @@ def _parser():
     playlist.set_defaults(save=True, include_waveform=False, include_beats=False)
     for parser in (analyze, batch, playlist):
         parser.add_argument("--backend", choices=("auto", "beat_this", "dsp"), default="auto")
-        parser.add_argument("--max-seconds", type=_positive, default=240.0)
+        parser.add_argument("--max-seconds", type=_positive, default=None,
+                            help="Analyze only the first N seconds (default: full audio, up to 1800 seconds)")
     for parser in (analyze, batch):
         parser.add_argument("--save", action=argparse.BooleanOptionalAction, default=True)
         parser.add_argument("--include-waveform", action="store_true")
@@ -121,6 +122,18 @@ def _parser():
     export = command(tracks, "export")
     export.add_argument("--format", choices=("json", "csv"), default="json")
     export.add_argument("--output", type=Path)
+
+    bookmarks = command(commands, "bookmark").add_subparsers(dest="action", required=True)
+    command(bookmarks, "list").add_argument("track_id", type=int)
+    add = command(bookmarks, "add")
+    add.add_argument("track_id", type=int)
+    add.add_argument("--label", required=True)
+    add.add_argument("--start", required=True, type=_number)
+    add.add_argument("--end", required=True, type=_number)
+    add.add_argument("--start-bar", type=int)
+    add.add_argument("--end-bar", type=int)
+    add.add_argument("--note", default="")
+    command(bookmarks, "delete").add_argument("bookmark_id", type=int)
 
     aliases = command(commands, "alias").add_subparsers(dest="action", required=True)
     command(aliases, "list").add_argument("--format", choices=("json", "table"), default="json")
@@ -168,6 +181,9 @@ def _schema(root):
         "library get": dict(ok="bool", item="track"),
         "library update": dict(ok="bool", item="track"),
         "library delete": dict(ok="bool", deleted="int"),
+        "bookmark list": dict(ok="bool", bookmarks="bookmark[]"),
+        "bookmark add": dict(ok="bool", bookmark="bookmark"),
+        "bookmark delete": dict(ok="bool", deleted="int"),
         "library export": {"stdout": "track[] or CSV", "--output": dict(ok="bool", format="str",
                                                                         path="str", bytes="int")},
         "alias list": aliases, "alias set": aliases, "alias delete": aliases,
@@ -194,6 +210,8 @@ def _schema(root):
                 spec["default"] = [] if action.nargs == "*" else action.default
             if action.choices:
                 spec["choices"] = action.choices
+            if action.dest == "max_seconds":
+                spec["description"] = action.help
             if len(action.option_strings) > 1:
                 spec["flags"] = action.option_strings
             if action.nargs in ("+", "*") or isinstance(action, argparse._AppendAction):
@@ -213,6 +231,9 @@ def _schema(root):
                  manual_bpm="int", created_at="str", updated_at="str")
     facet = dict(name="str", count="int")
     types = dict(track=track, facets=dict(total="int", artists=[facet], tags=[facet]),
+                 bookmark=dict(id="int", track_id="int", label="str", start_time="number",
+                               end_time="number", start_bar="int|null", end_bar="int|null",
+                               note="str", created_at="str", updated_at="str"),
                  playlist_item=dict(url="str", title="str", duration="number|null", canonical_url="str",
                                     already_in_library="bool", record_id="int|null", bpm="number|null"),
                  error=dict(ok=False, error="str", error_type="str", exit_code="int"))
@@ -443,6 +464,23 @@ def _library(args, store):
     return _export(args, store, data)
 
 
+def _bookmark(args, store):
+    if args.action == "delete":
+        if not store.delete_bookmark(args.bookmark_id):
+            raise NotFound(f"Bookmark {args.bookmark_id} not found")
+        return dict(ok=True, deleted=1)
+    if args.action == "list":
+        _get(store, args.track_id)
+        return dict(ok=True, bookmarks=store.list_bookmarks(args.track_id))
+    try:
+        bookmark = store.add_bookmark(args.track_id, label=args.label, start_time=args.start,
+                                      end_time=args.end, start_bar=args.start_bar,
+                                      end_bar=args.end_bar, note=args.note)
+    except KeyError:
+        raise NotFound(f"Track {args.track_id} not found")
+    return dict(ok=True, bookmark=bookmark)
+
+
 def _markers(args, store):
     if not 0 < args.id < 2**63:
         raise ValueError("Invalid track ID")
@@ -495,6 +533,8 @@ def main(argv=None):
             return _import_playlist(args)
         elif args.command == "markers":
             result = _markers(args, library.LibraryStore(args.db))
+        elif args.command == "bookmark":
+            result = _bookmark(args, library.LibraryStore(args.db))
         elif args.command == "enrich":
             source = args.source_type or ("yt-dlp" if args.url else "upload")
             result = dict(ok=True, **_enrich(args.db, args.title, args.url, source,
