@@ -7,7 +7,7 @@ const audio = $('audio');
 const practiceVideo = $('practice-video');
 const viewport = $('video-viewport');
 let videoMode = false, videoRequest = 0;
-let mirrored = false, zoom = 1, panX = 0, panY = 0, boxZoomMode = false, videoDrag;
+let mirrored = false, zoom = 1, panX = 0, panY = 0, wheelZoomEnabled = false, videoDrag;
 function activeMedia() {
   return videoMode ? practiceVideo : audio;
 }
@@ -268,7 +268,8 @@ function selectTrack(item, saved = item) {
   offsetMs = 0;
   canvas.setAttribute('aria-valuemax', track.duration);
   $('playback').classList.toggle('uncached', !track.audio_url);
-  $('open-video-btn').disabled = !(track.canonical_url || track.source_url || track.has_video);
+  const canOpenVideo = track.canonical_url || track.source_url || track.has_video;
+  $('open-video-btn').disabled = !canOpenVideo;
   $('bookmark-form').reset();
   $('bookmark-status').textContent = '';
   renderBookmarks();
@@ -284,6 +285,7 @@ function selectTrack(item, saved = item) {
     if (track.source_url) $('saved-info').append(action('试听/重测', () => retest(item)));
   }
   restoreTempo(saved.bpm);
+  if (track.audio_url && canOpenVideo) openVideo('1080');
 }
 const markings = [[60, 'Largo · 广板'], [76, 'Adagio · 柔板'], [108, 'Andante · 行板'],
   [120, 'Moderato · 中板'], [156, 'Allegro · 快板'], [176, 'Vivace · 活板'],
@@ -512,6 +514,7 @@ document.addEventListener('keydown', event => {
     ArrowLeft: event.shiftKey ? 'step-prev-frame' : 'step-prev-beat',
     ArrowRight: event.shiftKey ? 'step-next-frame' : 'step-next-beat',
     KeyM: !$('video-stage').hidden && 'video-mirror', KeyF: 'immersive-toggle',
+    KeyD: document.body.classList.contains('immersive-practice') && 'immersive-drawer-toggle',
     KeyA: 'loop-set-a', KeyB: 'loop-set-b', KeyL: 'loop-toggle',
     BracketLeft: 'loop-prev', BracketRight: 'loop-next'}[event.code];
   if (!id || $(id).disabled) return;
@@ -872,11 +875,24 @@ function switchMedia(toVideo) {
   updatePlayback();
   if (resume) playMedia();
 }
+const drawerToggle = $('immersive-drawer-toggle');
+function setDrawer(open) {
+  document.body.classList.toggle('immersive-drawer-open', open);
+  drawerToggle.setAttribute('aria-pressed', open);
+}
+drawerToggle.onclick = () => setDrawer(!document.body.classList.contains('immersive-drawer-open'));
+$('immersive-drawer-close').onclick = () => {
+  setDrawer(false);
+  drawerToggle.focus();
+};
 function setImmersive(value) {
+  setDrawer(false);
   document.body.classList.toggle('immersive-practice', value);
   $('immersive-toggle').setAttribute('aria-pressed', value);
   $('immersive-toggle').textContent = value ? '退出沉浸 (F / Esc)' : '沉浸模式';
   $('immersive-exit').hidden = !value || !$('video-stage').hidden;
+  if (!$('immersive-exit').hidden) $('immersive-exit').before(drawerToggle);
+  else $('immersive-toggle').before(drawerToggle);
   if (value) {
     closePreview();
     window.scrollTo(0, 0);
@@ -892,8 +908,8 @@ function updateVideoView() {
   panY = Math.max(-maxY, Math.min(maxY, panY));
   practiceVideo.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom}) scaleX(${mirrored ? -1 : 1})`;
   viewport.classList.toggle('zoomed', zoom > 1);
-  viewport.classList.toggle('box-zoom', boxZoomMode);
-  $('video-box-zoom').setAttribute('aria-pressed', boxZoomMode);
+  viewport.classList.toggle('wheel-zoom-active', wheelZoomEnabled);
+  $('video-wheel-zoom').setAttribute('aria-pressed', wheelZoomEnabled);
   $('video-zoom-readout').textContent = zoom.toFixed(1) + '×';
   $('video-mirror').setAttribute('aria-pressed', mirrored);
   for (const button of $('video-zoom').children) {
@@ -901,8 +917,8 @@ function updateVideoView() {
   }
 }
 new ResizeObserver(updateVideoView).observe(viewport);
-$('video-box-zoom').onclick = () => {
-  boxZoomMode = !boxZoomMode;
+$('video-wheel-zoom').onclick = () => {
+  wheelZoomEnabled = !wheelZoomEnabled;
   updateVideoView();
 };
 $('video-mirror').onclick = () => {
@@ -915,29 +931,23 @@ for (const button of $('video-zoom').children) {
     updateVideoView();
   };
 }
-const selection = $('video-selection');
 function cancelVideoDrag() {
   videoDrag = null;
-  selection.hidden = true;
 }
 function resetView() {
   cancelVideoDrag();
-  boxZoomMode = false;
   zoom = 1;
   panX = panY = 0;
   updateVideoView();
 }
 $('video-reset-view').onclick = viewport.ondblclick = resetView;
-function clampZoom(value) {
-  return Math.max(1, Math.min(4, value));
-}
 viewport.addEventListener('wheel', event => {
-  if (!videoMode) return;
+  if (!wheelZoomEnabled || !event.deltaY) return;
   event.preventDefault();
   const rect = viewport.getBoundingClientRect();
   const mx = event.clientX - rect.left - rect.width / 2;
   const my = event.clientY - rect.top - rect.height / 2;
-  const next = clampZoom(zoom * Math.exp(-event.deltaY * .002));
+  const next = Math.min(4, zoom * Math.exp(-event.deltaY * .002));
   if (next <= 1.02) return resetView();
   panX = mx - (mx - panX) * (next / zoom);
   panY = my - (my - panY) * (next / zoom);
@@ -947,48 +957,19 @@ viewport.addEventListener('wheel', event => {
 viewport.onpointerdown = event => {
   if (!videoMode || !event.isPrimary || event.button !== 0) return;
   viewport.setPointerCapture(event.pointerId);
-  const rect = viewport.getBoundingClientRect();
-  videoDrag = {id: event.pointerId, rect, x: event.clientX - rect.left, y: event.clientY - rect.top,
-    panX, panY, box: boxZoomMode || event.shiftKey, moved: false};
+  videoDrag = {id: event.pointerId, x: event.clientX, y: event.clientY, panX, panY, moved: false};
 };
 viewport.onpointermove = viewport.onpointerup = event => {
   const drag = videoDrag;
   if (!drag || drag.id !== event.pointerId) return;
-  const done = event.type === 'pointerup';
-  const {left, top, width, height} = drag.rect;
-  const x = event.clientX - left, y = event.clientY - top;
-  const dx = x - drag.x, dy = y - drag.y;
-  if (event.shiftKey && !drag.box) {
-    drag.box = true;
-    panX = drag.panX;
-    panY = drag.panY;
-    updateVideoView();
-  }
+  const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
   if (Math.hypot(dx, dy) >= 5) drag.moved = true;
-  if (drag.box) {
-    const endX = Math.max(0, Math.min(width, x)), endY = Math.max(0, Math.min(height, y));
-    const rw = Math.abs(endX - drag.x), rh = Math.abs(endY - drag.y);
-    if (!done) {
-      selection.hidden = false;
-      Object.assign(selection.style, {
-        left: Math.min(drag.x, endX) + 'px', top: Math.min(drag.y, endY) + 'px',
-        width: rw + 'px', height: rh + 'px'
-      });
-    } else if (rw >= 16 && rh >= 16) {
-      const cx = (drag.x + endX - width) / 2, cy = (drag.y + endY - height) / 2;
-      const next = clampZoom(zoom * Math.min(width / rw, height / rh));
-      panX = (panX - cx) * (next / zoom);
-      panY = (panY - cy) * (next / zoom);
-      zoom = next;
-      boxZoomMode = false;
-      updateVideoView();
-    }
-  } else if (drag.moved && zoom > 1) {
+  if (drag.moved && zoom > 1) {
     panX = drag.panX + dx;
     panY = drag.panY + dy;
     updateVideoView();
   }
-  if (done) {
+  if (event.type === 'pointerup') {
     cancelVideoDrag();
     if (!drag.moved) $('play-btn').click();
   }
@@ -1011,6 +992,7 @@ function showVideoStage(visible) {
 function closeVideo() {
   videoRequest++;
   setImmersive(false);
+  wheelZoomEnabled = false;
   if ($('video-stage').hidden) return;
   releaseVideo();
   showVideoStage(false);
@@ -1026,11 +1008,13 @@ async function restoreAudio() {
   return Boolean(await analyze('url', {'Content-Type': 'application/json'}, JSON.stringify({url})));
 }
 async function openVideo(quality) {
-  if (!await restoreAudio()) return;
+  // Reanalysis selects the cached track and starts its own video request.
+  if (!track.audio_url) return restoreAudio();
   const version = ++videoRequest;
   const local = track.has_video && track.source_type !== 'yt-dlp';
   const status = $('video-status');
   showVideoStage(true);
+  if (!$('immersive-exit').hidden) $('immersive-toggle').before(drawerToggle);
   $('immersive-exit').hidden = true;
   $('video-quality').hidden = local;
   function showStatus(message, loading = false) {
@@ -1042,8 +1026,6 @@ async function openVideo(quality) {
     }
   }
   showStatus(local ? '正在加载视频…' : `正在加载 ${quality}P 视频流…`, true);
-  if (window.matchMedia('(min-width: 1280px)').matches) $('playback').scrollIntoView({block: 'start'});
-  else $('video-stage').scrollIntoView({block: 'nearest'});
   try {
     const url = local ? track.audio_url : (await request('/api/fetch-video', 'POST', {
       url: track.source_url || track.canonical_url, quality
@@ -1066,7 +1048,12 @@ async function openVideo(quality) {
     showStatus(error.message);
   }
 }
-$('open-video-btn').onclick = () => openVideo('480');
+$('open-video-btn').onclick = () => {
+  openVideo('1080');
+  if (!track.audio_url) return;
+  if (window.matchMedia('(min-width: 1280px)').matches) $('playback').scrollIntoView({block: 'start'});
+  else $('video-stage').scrollIntoView({block: 'nearest'});
+};
 for (const button of $('video-quality').children) {
   button.onclick = () => {
     if (!videoMode || button.getAttribute('aria-pressed') !== 'true') openVideo(button.dataset.quality);
@@ -1242,6 +1229,7 @@ async function request(path, method = 'GET', body) {
 const biliInput = $('bili-search-input');
 const biliStatus = $('bili-search-status');
 const biliResults = $('bili-results');
+const biliBody = $('bili-results-body');
 const biliCollapsed = $('bili-results-collapsed');
 const biliMore = $('bili-load-more');
 let biliQuery = '', biliPage = 0, biliVersion = 0;
@@ -1251,12 +1239,15 @@ function foldBiliResults(fold) {
   const collapsed = fold && biliItems.length > 0;
   biliCollapsed.hidden = !collapsed;
   biliStatus.hidden = collapsed;
-  $('bili-results-body').hidden = collapsed || (!biliItems.length && biliMore.hidden);
+  $('bili-collapse-results').hidden = collapsed || !biliItems.length;
+  biliBody.hidden = collapsed || (!biliItems.length && biliMore.hidden);
   if (collapsed) {
+    closePreview();
     biliCollapsed.querySelector('span').textContent =
       '已收起 B 站搜索“' + biliQuery + '”的 ' + biliItems.length + ' 条结果';
   }
 }
+$('bili-collapse-results').onclick = () => foldBiliResults(true);
 $('bili-expand-results').onclick = () => foldBiliResults(false);
 
 async function analyzeFromPreview(url) {
@@ -1905,7 +1896,12 @@ function closePreview() {
 function positionPreview() {
   if (!previewTrigger) return;
   if (!previewTrigger.isConnected) return closePreview();
-  const rect = (previewTrigger.closest('.bili-card') || previewTrigger).getBoundingClientRect();
+  const card = previewTrigger.closest('.bili-card');
+  const rect = (card || previewTrigger).getBoundingClientRect();
+  if (card) {
+    const bounds = biliBody.getBoundingClientRect();
+    if (rect.bottom <= bounds.top || rect.top >= bounds.bottom) return closePreview();
+  }
   const {width, height} = popover.getBoundingClientRect();
   const below = rect.bottom + 8;
   const above = rect.top - height - 8;

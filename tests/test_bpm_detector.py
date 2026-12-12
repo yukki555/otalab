@@ -431,7 +431,9 @@ def test_http_endpoints(api):
     assert status == 200 and b'url-input' in body
     status, script, _ = api("/static/app.js")
     assert status == 200
-    for control in ("beat-grid-mode", "align-now", "mixer-controls", "video-box-zoom", "bookmark-templates"):
+    assert b"WOTAGEI // LAB" in body
+    for control in ("beat-grid-mode", "align-now", "mixer-controls", "video-wheel-zoom",
+                    "immersive-drawer-toggle", "immersive-drawer-close", "bili-collapse-results", "bookmark-templates"):
         assert body.count(f'id="{control}"'.encode()) == 1
         assert control.encode() in script
     assert api("/static/style.css")[0] == 200
@@ -1174,8 +1176,8 @@ def test_full_analysis_and_safety_limit(folder, monkeypatch):
 
 
 def test_fetch_video(url, folder, monkeypatch):
-    with pytest.raises(fetcher.UrlFetchError, match="480P"):
-        fetcher.fetch_video_from_url(url, quality="1080")
+    with pytest.raises(fetcher.UrlFetchError, match="1080P"):
+        fetcher.fetch_video_from_url(url, quality="2160")
     with pytest.raises(fetcher.UrlFetchError, match="公网"):
         fetcher.fetch_video_from_url(url + "/song.mp4")
     with pytest.raises(fetcher.UrlFetchError) as error:
@@ -1185,7 +1187,7 @@ def test_fetch_video(url, folder, monkeypatch):
     def run(args, **kwargs):
         assert "--fixup" not in args and "--no-playlist" in args
         assert args[args.index("--merge-output-format") + 1] == "mp4"
-        assert "height<=720" in args[args.index("-f") + 1]
+        assert "height<=1080" in args[args.index("-f") + 1]
         assert args[args.index("--proxy") + 1] == "socks5h://127.0.0.1:1234"
         assert kwargs["timeout"] == 90
         output = Path(args[args.index("-o") + 1].replace("%(ext)s", "mp4"))
@@ -1197,9 +1199,9 @@ def test_fetch_video(url, folder, monkeypatch):
     monkeypatch.setattr(fetcher, "_media_proxy", lambda _: nullcontext("socks5h://127.0.0.1:1234"))
     monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(fetcher.UrlFetchError) as error:
-        fetcher.fetch_video_from_url(url + "/page", quality="720", max_bytes=4, allow_private_for_tests=True)
+        fetcher.fetch_video_from_url(url + "/page", quality="1080", max_bytes=4, allow_private_for_tests=True)
     assert error.value.status_code == 413 and not list(folder.iterdir())
-    video = fetcher.fetch_video_from_url(url + "/page", quality="720", allow_private_for_tests=True)
+    video = fetcher.fetch_video_from_url(url + "/page", quality="1080", allow_private_for_tests=True)
     assert (video.title, video.source_type, video.content_type) == ("舞台", "yt-dlp-video", "video/mp4")
     assert video.file_path.name == "video.mp4" and video.temp_dir.name.startswith("bpm_video_")
     server.cleanup_stale_temp_dirs(folder)
@@ -1214,7 +1216,7 @@ def test_video_api(api, url, monkeypatch):
     source = url + "/song.mp4"
     assert api("/api/fetch-video", json.dumps(dict(url=source, quality="360")))[0] == 400
     status, result, _ = api("/api/fetch-video", json.dumps(dict(url=source)))
-    assert status == 200 and result["quality"] == "480" and result["size_bytes"] == len(AUDIO)
+    assert status == 200 and result["quality"] == "1080" and result["size_bytes"] == len(AUDIO)
     path = result["video_url"]
     assert path.startswith("/api/video/")
     status, data, headers = api(path, headers={"Range": "bytes=3-12"})

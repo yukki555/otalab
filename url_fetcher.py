@@ -27,8 +27,8 @@ from urllib import request
 
 ROOT = Path(__file__).resolve().parent
 MAX_BYTES = 50 * 1024 * 1024
-MAX_VIDEO_BYTES = 150 * 1024 * 1024
-VIDEO_QUALITIES = {"480": 480, "720": 720}
+MAX_VIDEO_BYTES = 350 * 1024 * 1024
+VIDEO_QUALITIES = {"480": 480, "720": 720, "1080": 1080}
 FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 EXTENSIONS = {".mp3", ".wav", ".flac", ".m4a", ".ogg", ".opus", ".aac", ".mp4", ".webm"}
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -516,10 +516,10 @@ def fetch_audio_from_url(url: str, *, max_bytes: int = MAX_BYTES, timeout: float
     return _fetch(url, max_bytes, timeout, allow_private_for_tests, None)
 
 
-def fetch_video_from_url(url: str, *, quality: str = "480", max_bytes: int = MAX_VIDEO_BYTES,
+def fetch_video_from_url(url: str, *, quality: str = "1080", max_bytes: int = MAX_VIDEO_BYTES,
                          timeout: float = 90.0, allow_private_for_tests: bool = False) -> FetchedAudio:
     if not isinstance(quality, str) or quality not in VIDEO_QUALITIES:
-        raise UrlFetchError("不支持的视频画质，仅支持 480P 或 720P。", 400)
+        raise UrlFetchError("不支持的视频画质，仅支持 480P、720P 或 1080P。", 400)
     return _fetch(url, max_bytes, timeout, allow_private_for_tests, quality)
 
 

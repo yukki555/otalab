@@ -411,7 +411,7 @@ class Handler(BaseHTTPRequestHandler):
     def _post(self, path):
         if path == "/api/fetch-video":
             data = self._library_body("url", "quality")
-            quality = data.get("quality", "480")
+            quality = data.get("quality", "1080")
             video = fetch_video_from_url(data.get("url"), quality=quality)
             try:
                 size = video.file_path.stat().st_size
