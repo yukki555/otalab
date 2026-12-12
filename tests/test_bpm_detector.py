@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
+import csv
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO, StringIO
@@ -7,9 +8,11 @@ import json
 from pathlib import Path
 import shutil
 import socket
+import sqlite3
 import subprocess
 import tempfile
-from threading import Thread
+from threading import Event, Thread
+import time
 from types import SimpleNamespace
 from urllib.parse import quote
 import wave
@@ -19,6 +22,7 @@ import pytest
 
 import bpm_engine
 import cli
+import markers
 from library import LibraryStore, LocalRuleEnricher, bpm_band_tag, canonicalize_url, detect_platform
 from bpm_engine import AudioAnalysisError, _summarize_neural_beats, analyze_audio_file
 import server
@@ -406,6 +410,7 @@ def test_http_endpoints(api):
     assert isinstance(health["beat_this"], bool)
     status, result, _ = api("/api/analyze-upload", AUDIO, {"X-Filename": quote("测试.wav"), "Content-Type": "audio/wav"})
     assert status == 200 and result["source_type"] == "upload" and result["title"] == "测试.wav"
+    assert {"musical_key", "camelot", "key_confidence"} <= result.keys()
     assert result["engine"] == "dsp" and result["beats"] == result["downbeats"] == []
     assert abs(result["bpm"] - 128) < 1
     assert result["canonical_url"] is None and result["artist"] == "未分类" and "本地" in result["tags"]
@@ -556,6 +561,7 @@ def test_library_api(api, url, monkeypatch):
     monkeypatch.setattr(server, "fetch_audio_from_url", fetch)
     _, result, _ = api("/api/analyze-url", json.dumps({"url": BV_URL + "?spm_id_from=x"}))
     assert result["canonical_url"] == BV_URL and result["artist"] == "イコラブ"
+    assert {"musical_key", "camelot", "key_confidence"} <= result.keys()
     assert result["record_id"] == 1 and "B站" in result["tags"]
     path = "/api/library/1"
     assert api(path, b'{"bpm":-1}', method="PATCH")[0] == 400
@@ -779,3 +785,219 @@ def test_cli_wrapper(folder):
     run = subprocess.run([*command, "library", "get", "999"], cwd=folder,
                          capture_output=True, encoding="utf-8", timeout=20)
     assert run.returncode == 5 and json.loads(run.stdout)["error"] in run.stderr
+
+
+@pytest.mark.parametrize("chords,key,code", [
+    ([(60, 64, 67), (65, 69, 72), (67, 71, 74)], "C Major", "8B"),
+    ([(57, 60, 64), (62, 65, 69), (64, 68, 71)], "A Minor", "8A"),
+])
+def test_musical_key(folder, monkeypatch, chords, key, code):
+    t = np.arange(RATE) / RATE
+    samples = np.concatenate([sum(np.sin(2 * np.pi * 440 * 2 ** ((note - 69) / 12) * t)
+                                  for note in chord) / 3 for chord in chords] * 2)
+    path = folder / "chords.wav"
+    path.write_bytes(wav_bytes(samples))
+    beats = np.arange(.2, 6, .5)
+    monkeypatch.setattr(bpm_engine, "_get_beat_this_tracker", lambda: lambda pcm, sr: (beats, beats[::4]))
+    for backend in ("dsp", "beat_this"):
+        result = analyze_audio_file(path, backend=backend)
+        assert result.engine == backend
+        assert (result.musical_key, result.camelot) == (key, code)
+        assert .45 <= result.key_confidence <= 1
+        assert round(result.key_confidence, 3) == result.key_confidence
+    assert bpm_engine._estimate_key(np.zeros(RATE)) == ("", "", 0.0)
+
+
+def test_marker_formats():
+    beats = [.36, .88, 1.36, 1.99, 2.55, 3.05]
+    args = ("歌名\r\nTest", 120, 10, .1, beats, [.4, 2.52])
+    data = markers.export_markers_csv(*args)
+    assert data.startswith("\ufeffMarker Name,Description,In,Out,Duration,Marker Type\r\n")
+    rows = list(csv.reader(StringIO(data[1:])))[1:]
+    assert len(rows) == len(beats)
+    assert rows[0] == ["Bar 1", "Downbeat · 120.0 BPM (0.360s)", "00:00:00:11",
+                       "00:00:00:11", "00:00:00:00", "Comment"]
+    assert rows[1][:2] == ["Beat 1.2", "120.0 BPM (0.880s)"]
+    bars = markers.export_markers_csv(*args, downbeats_only=True)
+    assert "Beat " not in bars and "Bar 2" in bars and bars.count("Comment") == 2
+    edl = markers.export_markers_edl(*args)
+    assert edl.startswith("TITLE: 歌名 Test\nFCM: NON-DROP FRAME\n\n")
+    assert "00:00:00:11 00:00:00:12 00:00:00:11 00:00:00:12" in edl
+    assert "|C:ResolveColorRed |M:Bar 1 |D:1" in edl
+    assert "|C:ResolveColorBlue |M:Beat 1.2 |D:1" in edl
+    assert "00:00:02:00 00:00:02:01" in edl
+    assert "Blue" not in markers.export_markers_edl(*args, downbeats_only=True)
+    assert markers.format_timecode(83.5) == "00:01:23:15"
+    assert markers.format_timecode(59.999, 25) == "00:01:00:00"
+    assert markers.format_timecode(3600, 29.97) == "00:59:56:12"
+    assert markers.resolve_marker_beats(120, 2.25, .25, [.9], []) == (
+        [.25, .75, 1.25, 1.75, 2.25], {0, 4})
+    assert markers.resolve_marker_beats(120, 10, 0, beats, []) == (beats, {0, 4})
+    assert markers.resolve_marker_beats(120, 10, 0, beats, [1.41]) == (beats, {2})
+
+
+def test_library_migration(folder):
+    path = folder / "legacy.db"
+    db = sqlite3.connect(path)
+    db.executescript("""
+        CREATE TABLE tracks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, canonical_url TEXT UNIQUE, source_url TEXT,
+            source_type TEXT, title TEXT, bpm REAL, detected_bpm REAL, confidence REAL,
+            confidence_label TEXT, tempo_marking TEXT, duration REAL, beat_offset REAL, engine TEXT,
+            artist TEXT, tags_json TEXT, manual_artist INTEGER DEFAULT 0, manual_tags INTEGER DEFAULT 0,
+            manual_bpm INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT
+        );
+        INSERT INTO tracks (id, title, artist, tags_json, bpm, duration, beat_offset, manual_bpm)
+        VALUES (7, 'Old', 'Artist', '["Live"]', 120, 2, 0.25, 1);
+    """)
+    db.close()
+    store = LibraryStore(path)
+    old, = store.list_tracks()
+    assert old["title"] == "Old" and old["tags"] == ["Live"] and old["manual_bpm"] == 1
+    assert old["musical_key"] == old["camelot"] == ""
+    assert old["key_confidence"] == old["beat_count"] == old["downbeat_count"] == 0
+    assert "(0.250s)" in markers.export_markers_csv(**store.get_track_markers_data(7))
+    beats = [.2, .68, 1.21, 1.73]
+    new = store.upsert_from_analysis({"bpm": 121}, title="New", source_url=BV_URL,
+                                     musical_key="F# Major", camelot="2B", key_confidence=.9,
+                                     beats=beats, downbeats=[.2])
+    store = LibraryStore(path)
+    assert store.find_by_canonical_url(BV_URL) == new
+    assert store.list_tracks(q="f# major") == store.list_tracks(q="2b") == [new]
+    assert new["beat_count"] == 4 and new["downbeat_count"] == 1
+    assert not {"beats", "downbeats", "beats_json", "downbeats_json"} & new.keys()
+    assert store.get_track_markers_data(new["id"])["beats"] == beats
+    assert store.get_track_markers_data(99) is None
+    assert "F# Major,2B,0.9" in store.export_csv()
+    assert json.loads(store.export_json())[0] == new
+
+
+def test_flat_playlist(monkeypatch):
+    url = "https://8.8.8.8/list"
+    info = {"title": "Collection", "entries": [
+        None, {"url": "file:///path"}, {"url": "BV1hFhVzUEmK", "title": "B站", "duration": 10},
+        {"url": "abcdefghijk", "title": "YT"}, {"webpage_url": BV_URL + "?p=2"}]}
+    monkeypatch.setattr(fetcher, "_media_proxy", lambda _: nullcontext("socks5h://proxy"))
+    monkeypatch.setattr(fetcher, "find_yt_dlp", lambda: "yt-dlp")
+
+    def run(args, **kwargs):
+        assert args[:9] == ["yt-dlp", "--ignore-config", "--no-plugin-dirs", "--no-cache-dir",
+                            "--proxy", "socks5h://proxy", "--flat-playlist", "--dump-single-json",
+                            "--no-warnings"]
+        assert args[-4:] == ["--playlist-end", "50" if "entries" in info else "1", "--", url]
+        assert kwargs["env"]["NO_PROXY"] == "" and kwargs["timeout"] == 35
+        return subprocess.CompletedProcess(args, 0, json.dumps(info))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    data = fetcher.resolve_playlist_urls(url, max_items=100)
+    assert data["playlist_title"] == "Collection" and data["source_url"] == url
+    assert [i["url"] for i in data["items"]] == [BV_URL, "https://www.youtube.com/watch?v=abcdefghijk",
+                                               BV_URL + "?p=2"]
+    assert data["items"][0]["duration"] == 10.0 and data["items"][1]["duration"] is None
+    info = {"title": "Single", "webpage_url": BV_URL, "url": "https://example.org/stream"}
+    assert fetcher.resolve_playlist_urls(url, max_items=0)["items"] == [
+        {"url": BV_URL, "title": "Single", "duration": None}]
+    with pytest.raises(fetcher.UrlFetchError):
+        fetcher.resolve_playlist_urls("http://127.0.0.1/")
+    monkeypatch.setattr(fetcher, "find_yt_dlp", lambda: None)
+    with pytest.raises(fetcher.UrlFetchError) as exc:
+        fetcher.resolve_playlist_urls(url)
+    assert exc.value.status_code == 422
+
+
+def test_playlist_job_and_markers(api, folder, monkeypatch):
+    server.LIBRARY.upsert_from_analysis({"bpm": 110}, title="Old", source_url=BV_URL)
+    items = [{"url": BV_URL + "?trackid=1", "title": "Old"},
+             {"url": BV_URL + "?p=2", "title": "Bad"}, {"url": BV_URL + "?p=3", "title": "New"}]
+    monkeypatch.setattr(server, "resolve_playlist_urls",
+                        lambda url, max_items: dict(playlist_title="List", source_url=url, items=items))
+    status, data, _ = api("/api/playlist/resolve", json.dumps({"url": BV_URL, "limit": 3}))
+    assert status == 200 and [i["already_in_library"] for i in data["items"]] == [True, False, False]
+    assert data["items"][0]["record_id"] == 1 and data["items"][0]["bpm"] == 110
+    assert data["items"][0]["canonical_url"] == BV_URL
+    started, release = Event(), Event()
+    directory = folder / "media"
+
+    def fetch(url):
+        directory.mkdir()
+        started.set()
+        assert release.wait(5)
+        return fetcher.FetchedAudio(directory / url[-1], "Fetched", url, "yt-dlp", "audio/wav", directory)
+
+    def analyze(path):
+        if path.name == "2":
+            raise AudioAnalysisError("bad media")
+        return bpm_engine.AnalysisResult(120, .8, "高", "", [], 6, 6, .1, [], "beat_this",
+                                         [.37, .9, 1.4, 1.85], [.37], "A Minor", "8A", .91)
+
+    monkeypatch.setattr(server, "fetch_audio_from_url", fetch)
+    monkeypatch.setattr(server, "analyze_audio_file", analyze)
+    status, job, _ = api("/api/playlist/import", json.dumps({"items": items}))
+    assert status == 202 and job["status"] == "running" and job["total"] == 3
+    path = "/api/jobs/" + job["job_id"]
+    try:
+        assert started.wait(3)
+        state = api(path)[1]
+        assert state["done"] == state["skipped"] == 1 and state["current_title"] == "Bad"
+    finally:
+        release.set()
+    for _ in range(100):
+        state = api(path)[1]
+        if state["status"] == "done":
+            break
+        time.sleep(.01)
+    assert state["status"] == "done" and state["done"] == 3
+    assert state["skipped"] == state["succeeded"] == state["failed"] == 1
+    assert state["results"][1]["error"] == "bad media" and not directory.exists()
+    assert api("/api/library?q=8A")[1]["items"][0]["beat_count"] == 4
+    assert api("/api/jobs/missing")[0] == 404
+    assert api("/api/playlist/import", json.dumps({"items": items * 17}))[0] == 400
+    path = "/api/library/2/markers"
+    status, raw, headers = api(path + "?format=csv&fps=25&downbeats_only=1")
+    assert status == 200 and headers["Content-Type"] == "text/csv; charset=utf-8"
+    assert 'filename="markers-2.csv"' in headers["Content-Disposition"]
+    assert raw.startswith(b"\xef\xbb\xbf") and b"(0.370s)" in raw and b"00:00:00:09" in raw and b"Beat " not in raw
+    status, raw, headers = api(path + "?format=edl")
+    assert status == 200 and headers["Content-Type"] == "text/plain; charset=utf-8"
+    assert b"ResolveColorRed" in raw and b"ResolveColorBlue" in raw
+    assert api(path + "?fps=nan")[0] == api(path + "?format=txt")[0] == 400
+    assert api("/api/library/999/markers")[0] == 404
+
+
+def test_cli_playlist_and_markers(capsys, folder, monkeypatch):
+    db = folder / "tracks.db"
+    download = folder / "download"
+
+    def resolve(url, max_items):
+        assert max_items == 20
+        return dict(playlist_title="List", source_url=url, items=[dict(url=BV_URL, title="Song", duration=16)])
+
+    def fetch(url):
+        download.mkdir()
+        path = download / "file.wav"
+        path.write_bytes(AUDIO)
+        return fetcher.FetchedAudio(path, "Song", url, "yt-dlp", "audio/wav", download)
+
+    monkeypatch.setattr(fetcher, "resolve_playlist_urls", resolve)
+    monkeypatch.setattr(fetcher, "fetch_audio_from_url", fetch)
+    args = ["import-playlist", BV_URL, "--db", str(db), "--backend", "dsp", "--max-seconds", "6"]
+    preview = cli_json(capsys, *args, "--dry-run")
+    assert not preview["items"][0]["already_in_library"] and not db.exists()
+    result = cli_json(capsys, *args)
+    assert result["status"] == "succeeded" and result["analyzed_duration"] == 6
+    assert {"musical_key", "camelot", "key_confidence"} <= result.keys() and not download.exists()
+    assert cli_json(capsys, *args, "--dry-run")["items"][0]["record_id"] == 1
+    assert cli_json(capsys, *args, "--format", "json")["skipped"] == 1
+    assert cli_json(capsys, *args, "--no-skip-existing")["record_id"] == 1
+    args = ["markers", "1", "--db", str(db)]
+    assert cli.main(args) == 0 and capsys.readouterr().out.startswith("\ufeffMarker Name,")
+    assert cli.main([*args, "--format", "edl"]) == 0
+    assert "ResolveColorBlue" in capsys.readouterr().out
+    target = folder / "bars.edl"
+    summary = cli_json(capsys, *args, "--format", "edl", "--fps", 24, "--downbeats-only", "--output", target)
+    assert summary["bytes"] == target.stat().st_size and "Blue" not in target.read_text()
+    cli_json(capsys, *args, "--output", db, code=2)
+    cli_json(capsys, "markers", 99, "--db", db, code=5)
+    schema = cli_json(capsys, "schema")
+    assert {"import-playlist", "markers"} <= schema["commands"].keys()
+    assert {"musical_key", "camelot", "key_confidence"} <= schema["types"]["track"].keys()

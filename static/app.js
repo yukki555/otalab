@@ -39,7 +39,8 @@ function activate(tab) {
 tabs.forEach((tab, i) => {
   tab.onclick = () => activate(tab);
   tab.onkeydown = event => {
-    const index = {ArrowLeft: (i + 2) % 3, ArrowRight: (i + 1) % 3, Home: 0, End: 2}[event.key];
+    const index = {ArrowLeft: (i + tabs.length - 1) % tabs.length, ArrowRight: (i + 1) % tabs.length,
+      Home: 0, End: tabs.length - 1}[event.key];
     if (index === undefined) return;
     event.preventDefault();
     activate(tabs[index]);
@@ -56,7 +57,8 @@ $('retry').onclick = () => {
   if (!$('url-panel').hidden) {
     input.focus();
     input.select();
-  } else if (!$('upload-panel').hidden) $('choose').focus();
+  } else if (!$('playlist-panel').hidden) $('playlist-input').focus();
+  else if (!$('upload-panel').hidden) $('choose').focus();
   else $('tap-pad').focus();
 };
 input.oninput = () => {
@@ -517,6 +519,107 @@ async function request(path, method = 'GET', body) {
   if (!response.ok) throw new Error(data.error || '请重试。');
   return data;
 }
+const playlistInput = $('playlist-input');
+const playlistStatus = $('playlist-status');
+const playlistProgress = $('playlist-progress');
+const playlistPreview = $('playlist-preview');
+const importButton = $('import-playlist-btn');
+let playlistItems = [];
+
+function playlistBusy(value) {
+  playlistInput.disabled = $('resolve-playlist-btn').disabled = value;
+}
+function updateImportCount() {
+  const n = playlistItems.filter(({check}) => check.checked).length;
+  importButton.disabled = n === 0;
+  importButton.textContent = '开始批量导入 (' + n + ' 首)';
+}
+playlistInput.oninput = () => {
+  playlistPreview.hidden = playlistProgress.hidden = $('playlist-library').hidden = true;
+  playlistStatus.textContent = '每次最多解析 30 首，默认跳过已入库曲目。';
+};
+$('playlist-form').onsubmit = async event => {
+  event.preventDefault();
+  playlistBusy(true);
+  playlistPreview.hidden = playlistProgress.hidden = $('playlist-library').hidden = true;
+  playlistStatus.textContent = '正在解析合集…';
+  try {
+    const data = await request('/api/playlist/resolve', 'POST', {url: playlistInput.value.trim()});
+    if (!data.items.length) throw new Error('未找到可导入的曲目。');
+    $('playlist-title').textContent = (data.playlist_title || '合集') + ' · ' + data.items.length + ' 首';
+    const list = $('playlist-items');
+    list.replaceChildren();
+    playlistItems = data.items.map(item => {
+      const label = element('label');
+      const check = element('input');
+      check.type = 'checkbox';
+      check.checked = !item.already_in_library;
+      check.onchange = updateImportCount;
+      const info = element('span', '', item.title);
+      info.append(element('small', '', item.canonical_url));
+      label.append(check, info);
+      if (item.already_in_library) label.append(element('span', 'tag', '已在曲库'));
+      list.append(label);
+      return {item, check};
+    });
+    updateImportCount();
+    playlistStatus.textContent = '勾选已入库曲目会重新检测。';
+    playlistPreview.hidden = false;
+  } catch (error) {
+    playlistStatus.textContent = error.message;
+  } finally {
+    playlistBusy(false);
+  }
+};
+$('playlist-all').onclick = () => {
+  for (const {check} of playlistItems) check.checked = true;
+  updateImportCount();
+};
+$('playlist-skip').onclick = () => {
+  for (const {item, check} of playlistItems) check.checked = !item.already_in_library;
+  updateImportCount();
+};
+importButton.onclick = async () => {
+  const selection = playlistItems.filter(({check}) => check.checked);
+  const items = selection.map(({item}) => ({url: item.url, title: item.title}));
+  playlistBusy(true);
+  playlistPreview.hidden = true;
+  playlistProgress.max = items.length;
+  playlistProgress.value = 0;
+  playlistProgress.hidden = false;
+  playlistStatus.textContent = '正在准备导入…';
+  let job;
+  try {
+    job = await request('/api/playlist/import', 'POST', {
+      items, skip_existing: !selection.some(({item}) => item.already_in_library)
+    });
+    while (true) {
+      const state = await request('/api/jobs/' + job.job_id);
+      playlistProgress.value = state.done;
+      const finished = state.status === 'done';
+      const title = finished ? '导入完成' : `正在导入 ${state.done + 1}/${state.total}：${state.current_title}`;
+      playlistStatus.textContent = title + ` · 成功 ${state.succeeded} · 跳过 ${state.skipped} · 失败 ${state.failed}`;
+      if (finished) {
+        for (const result of state.results) {
+          if (result.status === 'failed') playlistStatus.append(element('span', 'import-error',
+            result.title + '：' + result.error));
+        }
+        $('playlist-library').hidden = false;
+        await refreshLibrary().catch(libraryError);
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 750));
+    }
+  } catch (error) {
+    playlistProgress.hidden = true;
+    playlistPreview.hidden = !!job;
+    playlistStatus.textContent = (job ? '无法获取进度，任务可能仍在运行。' : '') + error.message;
+  } finally {
+    playlistBusy(false);
+  }
+};
+$('playlist-library').onclick = () => switchView($('library-tab'));
+
 let refreshVersion = 0;
 async function refreshLibrary() {
   const version = ++refreshVersion;
@@ -551,7 +654,21 @@ async function mutate(path, method, body) {
 function splitTags(value) {
   return [...new Set(value.split(/[,，\n]/).map(t => t.trim()).filter(Boolean))];
 }
+function markerLink(id, format, text) {
+  const link = element('a', 'export marker-link', text);
+  link.href = '/api/library/' + id + '/markers?format=' + format;
+  link.download = 'markers-' + id + '.' + format;
+  return link;
+}
 function showMetadata(item) {
+  const key = $('key-badge');
+  key.hidden = !item.musical_key;
+  key.textContent = [item.musical_key, item.camelot].filter(Boolean).join(' · ');
+  key.title = '调性置信度 ' + Math.round(item.key_confidence * 100) + '%';
+  const markers = $('result-markers');
+  markers.hidden = !track.record_id;
+  if (track.record_id) markers.replaceChildren('导出标记', markerLink(track.record_id, 'csv', 'PR/剪映 CSV'),
+    markerLink(track.record_id, 'edl', 'Resolve EDL'));
   $('title').textContent = $('title').title = item.title;
   if (document.activeElement !== $('result-artist')) $('result-artist').value = item.artist;
   $('result-tags').replaceChildren(...item.tags.map(tag => {
@@ -643,7 +760,8 @@ function renderLibrary() {
   const matches = items.filter(item =>
     (!artistFilter || item.artist === artistFilter) && (!tagFilter || item.tags.includes(tagFilter)) &&
     item.bpm >= min && item.bpm < max &&
-    (!q || [item.title, item.artist, ...item.tags].some(text => text.toLowerCase().includes(q))));
+    (!q || [item.title, item.artist, item.musical_key, item.camelot, ...item.tags]
+      .some(text => text.toLowerCase().includes(q))));
   const sort = $('sort').value;
   if (sort !== 'updated_desc') matches.sort((a, b) => sort === 'bpm_asc' ? a.bpm - b.bpm : b.bpm - a.bpm);
   for (const id of selectedIds) if (!matches.some(item => item.id === id)) selectedIds.delete(id);
@@ -674,7 +792,9 @@ function trackRow(item) {
   const title = element('h3', '', item.title);
   title.title = item.title;
   const tags = element('div', 'wrap');
-  tags.append(element('span', 'artist', item.artist), ...item.tags.map(tag => element('span', 'tag', tag)));
+  tags.append(element('span', 'artist', item.artist));
+  if (item.musical_key) tags.append(element('span', 'key-pill', item.camelot + ' · ' + item.musical_key));
+  tags.append(...item.tags.map(tag => element('span', 'tag', tag)));
   info.append(title, tags);
   const actions = element('div', 'wrap actions');
   if (item.canonical_url) {
@@ -688,6 +808,7 @@ function trackRow(item) {
     }));
     actions.append(action('试听/重测', () => retest(item)));
   }
+  actions.append(markerLink(item.id, 'csv', '标记 CSV'), markerLink(item.id, 'edl', 'EDL'));
   actions.append(action('编辑', () => {
     const editor = row.querySelector('form');
     if (editor) editor.remove();

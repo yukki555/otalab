@@ -10,6 +10,7 @@ import sys
 
 import bpm_engine
 import library
+import markers
 import url_fetcher
 
 
@@ -66,13 +67,28 @@ def _parser():
     batch.add_argument("--file", type=Path)
     batch.add_argument("--stdin", action="store_true")
     batch.add_argument("--format", choices=("json", "ndjson"), default="ndjson")
-    for parser in (analyze, batch):
+    playlist = command(commands, "import-playlist")
+    playlist.add_argument("url")
+    playlist.add_argument("--limit", type=int, default=20)
+    playlist.add_argument("--skip-existing", action=argparse.BooleanOptionalAction, default=True)
+    playlist.add_argument("--dry-run", action="store_true")
+    playlist.add_argument("--format", choices=("ndjson", "json"))
+    playlist.set_defaults(save=True, include_waveform=False, include_beats=False)
+    for parser in (analyze, batch, playlist):
         parser.add_argument("--backend", choices=("auto", "beat_this", "dsp"), default="auto")
         parser.add_argument("--max-seconds", type=_positive, default=240.0)
+    for parser in (analyze, batch):
         parser.add_argument("--save", action=argparse.BooleanOptionalAction, default=True)
         parser.add_argument("--include-waveform", action="store_true")
         parser.add_argument("--include-beats", action="store_true")
     analyze.add_argument("--title")
+
+    marker = command(commands, "markers")
+    marker.add_argument("id", type=int)
+    marker.add_argument("--format", choices=("csv", "edl"), default="csv")
+    marker.add_argument("--fps", type=_positive, default=30.0)
+    marker.add_argument("--downbeats-only", action="store_true")
+    marker.add_argument("--output", type=Path)
 
     enrich = command(commands, "enrich")
     enrich.add_argument("--title", required=True)
@@ -126,6 +142,7 @@ def _schema(root):
     analysis = dict(ok="bool", saved="bool", record_id="int|null", title="str", artist="str",
                     tags="str[]", canonical_url="str|null", source_url="str", source_type="str",
                     bpm="number", confidence="number", confidence_label="str", tempo_marking="str",
+                    musical_key="str", camelot="str", key_confidence="number",
                     candidates=[{"bpm": "number", "score": "number"}], duration="number",
                     analyzed_duration="number", beat_offset="number", engine="str", beat_count="int",
                     downbeat_count="int", waveform="number[] if --include-waveform",
@@ -136,6 +153,13 @@ def _schema(root):
         "schema": dict(ok="bool", name="str", version="str", exit_codes="object",
                        commands="object", capabilities="object", global_options="object", types="object"),
         "analyze": analysis,
+        "import-playlist": {"--dry-run": dict(ok="bool", playlist_title="str", source_url="str",
+                                              items="playlist_item[]", total="int"),
+                            "ndjson": "one preview, analyze result, skipped item or error per line",
+                            "json": dict(ok="bool", total="int", succeeded="int", skipped="int",
+                                         failed="int", results="object[]")},
+        "markers": {"stdout": "UTF-8 BOM CSV or CMX 3600 EDL",
+                    "--output": dict(ok="bool", format="str", path="str", bytes="int")},
         "batch-analyze": {"ndjson": "one analyze result or error with target per line",
                           "json": dict(ok="bool", total="int", succeeded="int", failed="int",
                                        results="(analyze result or error with target)[]")},
@@ -178,14 +202,19 @@ def _schema(root):
         commands[name] = dict(arguments=arguments, output=outputs[name])
 
     describe(root, "")
+    commands["import-playlist"]["arguments"]["--format"]["default"] = "json with --dry-run, else ndjson"
+    commands["import-playlist"]["arguments"]["--limit"].update(min=1, max=50)
     commands["enrich"]["arguments"]["--source-type"]["default"] = "yt-dlp with --url, else upload"
     track = {key: analysis[key] for key in ("canonical_url", "source_url", "source_type", "title",
              "bpm", "confidence", "confidence_label", "tempo_marking", "duration", "beat_offset",
-             "engine", "artist", "tags")}
+             "engine", "artist", "tags", "musical_key", "camelot", "key_confidence",
+             "beat_count", "downbeat_count")}
     track.update(id="int", detected_bpm="number", manual_artist="int", manual_tags="int",
                  manual_bpm="int", created_at="str", updated_at="str")
     facet = dict(name="str", count="int")
     types = dict(track=track, facets=dict(total="int", artists=[facet], tags=[facet]),
+                 playlist_item=dict(url="str", title="str", duration="number|null", canonical_url="str",
+                                    already_in_library="bool", record_id="int|null", bpm="number|null"),
                  error=dict(ok=False, error="str", error_type="str", exit_code="int"))
     return dict(ok=True, name="tempopulse", version="1.0", exit_codes=EXIT_CODES,
                 global_options={"--db": str(library.DEFAULT_DB), "--pretty": False},
@@ -206,7 +235,7 @@ def _enrich(db_path, title, url, source_type, bpm, meta_artist):
                 artist=artist, tags=tags)
 
 
-def _analyze(args, target):
+def _analyze(args, target, store=None):
     audio = None
     try:
         if target.lower().startswith(("http://", "https://")):
@@ -228,7 +257,7 @@ def _analyze(args, target):
             shutil.rmtree(audio.temp_dir)
 
     if args.save:
-        item = library.LibraryStore(args.db).upsert_from_analysis(
+        item = (store or library.LibraryStore(args.db)).upsert_from_analysis(
             result, title=title, source_url=url, source_type=source_type, meta_artist=meta_artist)
     else:
         item = _enrich(args.db, title, url, source_type, result["bpm"], meta_artist)
@@ -307,6 +336,55 @@ def _batch(args):
     return int(failed > 0)
 
 
+def _import_playlist(args):
+    playlist = url_fetcher.resolve_playlist_urls(args.url, max_items=max(1, min(50, args.limit)))
+    items = playlist["items"]
+    fmt = args.format or ("json" if args.dry_run else "ndjson")
+    for item in items:
+        item["canonical_url"] = library.canonicalize_url(item["url"])
+    if args.dry_run:
+        # A preview must not create or migrate the database.
+        with (closing(sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True))
+              if args.db.is_file() else nullcontext()) as db:
+            has_tracks = db and db.execute("SELECT 1 FROM sqlite_master WHERE name='tracks'").fetchone()
+            for item in items:
+                row = has_tracks and db.execute("SELECT id, bpm FROM tracks WHERE canonical_url = ?",
+                                                (item["canonical_url"],)).fetchone()
+                item.update(already_in_library=bool(row), record_id=row and row[0], bpm=row and row[1])
+                if fmt == "ndjson":
+                    print(_json(item), flush=True)
+        if fmt == "json":
+            print(_json(dict(ok=True, total=len(items), **playlist), args.pretty))
+        return 0
+
+    store = library.LibraryStore(args.db)
+    results = []
+    skipped = failed = 0
+    for item in items:
+        try:
+            saved = store.find_by_canonical_url(item["canonical_url"]) if args.skip_existing else None
+            if saved:
+                result = dict(ok=True, status="skipped", title=saved["title"],
+                              record_id=saved["id"], bpm=saved["bpm"], canonical_url=item["canonical_url"])
+                skipped += 1
+            else:
+                args.title = item.get("title")
+                result = _analyze(args, item["url"], store)
+                result["status"] = "succeeded"
+        except Exception as exc:
+            result = dict(_error(exc), status="failed")
+            failed += 1
+        result["url"] = item["url"]
+        if fmt == "ndjson":
+            print(_json(result), flush=True)
+        else:
+            results.append(result)
+    if fmt == "json":
+        print(_json(dict(ok=not failed, total=len(items), succeeded=len(items) - skipped - failed,
+                         skipped=skipped, failed=failed, results=results), args.pretty))
+    return int(failed > 0)
+
+
 def _get(store, track_id):
     if not 0 < track_id < 2**63:
         raise ValueError("Invalid track ID")
@@ -350,7 +428,7 @@ def _library(args, store):
                                     bpm_min=args.bpm_min, bpm_max=args.bpm_max, sort=args.sort)
         items = matches[:args.limit]
         if args.format == "table":
-            return _table(items, ("id", "bpm", "artist", "title", "tags"))
+            return _table(items, ("id", "bpm", "musical_key", "camelot", "artist", "title", "tags"))
         return dict(ok=True, count=len(items), total=len(matches), items=items, facets=store.list_facets())
     if args.action == "get":
         return dict(ok=True, item=_get(store, args.id))
@@ -362,8 +440,22 @@ def _library(args, store):
             raise NotFound("No matching tracks")
         return dict(ok=True, deleted=deleted)
     data = store.export_csv() if args.format == "csv" else _json(store.list_tracks(), args.pretty)
+    return _export(args, store, data)
+
+
+def _markers(args, store):
+    if not 0 < args.id < 2**63:
+        raise ValueError("Invalid track ID")
+    data = store.get_track_markers_data(args.id)
+    if data is None:
+        raise NotFound(f"Track {args.id} not found")
+    export = markers.export_markers_csv if args.format == "csv" else markers.export_markers_edl
+    return _export(args, store, export(**data, fps=args.fps, downbeats_only=args.downbeats_only))
+
+
+def _export(args, store, data):
     if args.output is None:
-        sys.stdout.write(data if args.format == "csv" else data + "\n")
+        sys.stdout.write(data + "\n" if args.format == "json" else data)
         return
     if args.output.exists() and args.output.samefile(store.path):
         raise ValueError("Cannot export over the library database")
@@ -399,6 +491,10 @@ def main(argv=None):
             result = _analyze(args, args.target)
         elif args.command == "batch-analyze":
             return _batch(args)
+        elif args.command == "import-playlist":
+            return _import_playlist(args)
+        elif args.command == "markers":
+            result = _markers(args, library.LibraryStore(args.db))
         elif args.command == "enrich":
             source = args.source_type or ("yt-dlp" if args.url else "upload")
             result = dict(ok=True, **_enrich(args.db, args.title, args.url, source,

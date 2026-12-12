@@ -4,9 +4,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import ipaddress
 import json
+import math
 import mimetypes
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import socket
@@ -207,6 +209,60 @@ def _media_proxy(allow_private):
 def find_yt_dlp() -> str | None:
     local = Path(sys.executable).parent / "yt-dlp"
     return str(local) if local.is_file() else shutil.which("yt-dlp")
+
+
+def resolve_playlist_urls(url: str, *, max_items: int = 30, timeout: float = 35.0,
+                          allow_private_for_tests: bool = False) -> dict:
+    max_items = max(1, min(50, max_items))
+    url = validate_public_url(url, allow_private_for_tests=allow_private_for_tests)
+    binary = find_yt_dlp()
+    if not binary:
+        raise UrlFetchError("解析合集需要安装 yt-dlp。", 422)
+    try:
+        with _media_proxy(allow_private_for_tests) as proxy:
+            run = subprocess.run(
+                [binary, "--ignore-config", "--no-plugin-dirs", "--no-cache-dir",
+                 "--proxy", proxy, "--flat-playlist", "--dump-single-json", "--no-warnings",
+                 "--playlist-end", str(max_items), "--", url],
+                capture_output=True, text=True, encoding="utf-8", timeout=timeout, check=True,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "NO_PROXY": "", "no_proxy": "",
+                     **({"SSL_CERT_FILE": ca} if (ca := _ca_bundle()) else {})})
+        info = json.loads(run.stdout)
+        if not isinstance(info, dict) or not isinstance(info.get("entries", []), list):
+            raise ValueError
+    except subprocess.TimeoutExpired as exc:
+        raise UrlFetchError("解析合集超时，请稍后重试。", 504) from exc
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        raise UrlFetchError("无法解析合集，请检查链接及访问权限。", 422) from exc
+
+    items = []
+    for entry in info.get("entries", [info]):
+        if not isinstance(entry, dict):
+            continue
+        # For a single video, 'url' may be a temporary signed media stream.
+        link = entry.get("webpage_url") or (url if entry is info else entry.get("url") or entry.get("id"))
+        if not isinstance(link, str):
+            continue
+        link = link.strip()
+        if re.fullmatch(r"BV[0-9A-Za-z]+", link):
+            link = f"https://www.bilibili.com/video/{link}/"
+        elif re.fullmatch(r"[0-9A-Za-z_-]{11}", link):
+            link = f"https://www.youtube.com/watch?v={link}"
+        try:
+            parts = urlsplit(link)
+            if (parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None
+                    or parts.port == 0 or any(ord(c) < 33 or c in "\\\x7f" for c in link)):
+                continue
+        except ValueError:
+            continue
+        duration = entry.get("duration")
+        if type(duration) not in (float, int) or not 0 <= duration < math.inf:
+            duration = None
+        items.append(dict(url=link, title=str(entry.get("title") or link),
+                          duration=float(duration) if duration is not None else None))
+        if len(items) == max_items:
+            break
+    return dict(playlist_title=str(info.get("title") or ""), source_url=url, items=items)
 
 
 def _too_large(limit):

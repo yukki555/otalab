@@ -36,6 +36,7 @@
     <section class="panel input-panel" aria-label="音频输入">
       <div role="tablist" aria-label="输入方式">
         <button id="url-tab" role="tab" aria-selected="true" aria-controls="url-panel"><svg><use href="#link"/></svg>输入网址</button>
+        <button id="playlist-tab" role="tab" aria-selected="false" aria-controls="playlist-panel" tabindex="-1"><svg viewBox="0 0 24 24"><path d="M3 5h18M3 11h10M3 17h8M17 11v10m-5-5h10"/></svg>合集导入</button>
         <button id="upload-tab" role="tab" aria-selected="false" aria-controls="upload-panel" tabindex="-1"><svg><use href="#file"/></svg>本地音频</button>
         <button id="tap-tab" role="tab" aria-selected="false" aria-controls="tap-panel" tabindex="-1"><svg><use href="#tap"/></svg>手动打拍</button>
         <span class="ticks" aria-hidden="true"></span>
@@ -50,6 +51,26 @@
         </div>
         <p id="url-help">支持 MP3/WAV/FLAC 等直链及常见视频/音乐网页，单文件上限 50MB</p>
       </form>
+      <div id="playlist-panel" role="tabpanel" aria-labelledby="playlist-tab" hidden>
+        <form id="playlist-form" class="url-row">
+          <div class="field">
+            <input id="playlist-input" type="url" aria-label="合集网址" placeholder="粘贴 B站收藏夹/合集/多P 或 YouTube 播放列表链接..." spellcheck="false" required>
+          </div>
+          <button id="resolve-playlist-btn" class="primary">解析列表</button>
+        </form>
+        <div id="playlist-preview" hidden>
+          <div class="wrap">
+            <strong id="playlist-title"></strong>
+            <button id="playlist-all">全选</button>
+            <button id="playlist-skip">跳过已入库</button>
+          </div>
+          <div id="playlist-items"></div>
+          <button id="import-playlist-btn" class="primary"></button>
+        </div>
+        <progress id="playlist-progress" aria-label="导入进度" hidden></progress>
+        <p id="playlist-status" role="status">每次最多解析 30 首，默认跳过已入库曲目。</p>
+        <button id="playlist-library" hidden>查看曲库</button>
+      </div>
       <div id="upload-panel" role="tabpanel" aria-labelledby="upload-tab" hidden>
         <div id="dropzone">
           <input hidden id="file-input" type="file" accept="audio/*,video/*,.flac,.opus,.m4a,.wav">
@@ -97,7 +118,7 @@
       <div class="hero">
         <div aria-live="polite">
           <div class="reading"><strong id="bpm"></strong> BPM</div>
-          <div class="details"><span id="confidence"></span><span id="marking"></span></div>
+          <div class="details"><span id="confidence"></span><span id="marking"></span><span id="key-badge" class="key-pill" hidden></span></div>
         </div>
         <div class="track">
           <h2 id="title"></h2>
@@ -113,6 +134,7 @@
         <div id="result-tags" class="wrap"></div>
         <input id="add-tag" placeholder="+ 标签" aria-label="添加标签，回车保存">
         <span id="result-link"></span>
+        <span id="result-markers" class="wrap" hidden></span>
         <span id="save-status" role="status"></span>
       </div>
       <div id="saved-info" hidden></div>
@@ -156,7 +178,7 @@
       <section class="panel" aria-label="曲目列表">
         <div class="toolbar">
           <div class="wrap tools">
-            <input type="search" id="search" aria-label="搜索歌名、艺人或标签" placeholder="搜索歌名、艺人或标签...">
+            <input type="search" id="search" aria-label="搜索歌名、艺人、标签、调性或 Camelot" placeholder="搜索歌名、艺人、标签或调性...">
             <select id="sort" aria-label="排序">
               <option value="updated_desc">最新保存</option>
               <option value="bpm_asc">BPM 从低到高</option>

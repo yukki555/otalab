@@ -37,6 +37,9 @@ class AnalysisResult:
     engine: str = "dsp"
     beats: list[float] = field(default_factory=list)
     downbeats: list[float] = field(default_factory=list)
+    musical_key: str = ""
+    camelot: str = ""
+    key_confidence: float = 0.0
 
 
 def check_ffmpeg() -> bool:
@@ -99,6 +102,51 @@ def _decode(path, limit):
     if not np.isfinite(duration) or duration <= 0:
         duration = pcm.size / SR
     return pcm, duration
+
+
+MAJOR_PROFILE = [5.0, 2.0, 3.5, 2.0, 4.5, 4.0, 2.0, 4.5, 2.0, 3.5, 1.5, 4.0]
+MINOR_PROFILE = [5.0, 2.0, 3.5, 4.5, 2.0, 4.0, 2.0, 4.5, 3.5, 2.0, 1.5, 4.0]
+_NOTES = "C C# D Eb E F F# G Ab A Bb B".split()
+_CAMELOT = ("8B 3B 10B 5B 12B 7B 2B 9B 4B 11B 6B 1B "
+            "5A 12A 7A 2A 9A 4A 11A 6A 1A 8A 3A 10A").split()
+
+
+def _estimate_key(pcm: np.ndarray) -> tuple[str, str, float]:
+    n_fft, hop = 4096, 2048
+    if len(pcm) < n_fft:
+        return "", "", 0.0
+    frames = np.lib.stride_tricks.sliding_window_view(pcm, n_fft)[::hop]
+    window = np.hanning(n_fft).astype(np.float32)
+    freq = np.fft.rfftfreq(n_fft, 1 / SR)
+    lo, hi = np.searchsorted(freq, [65.0, 2093.0])
+    midi = 69 + 12 * np.log2(freq[lo:hi] / 440)
+    distance = (midi[:, None] - np.arange(12) + 6) % 12 - 6
+    weights = np.exp(-0.5 * (distance / 0.28) ** 2)
+
+    # Average before projecting onto pitch classes to keep the STFT bounded.
+    spectrum = np.zeros(hi - lo)
+    active = 0
+    for start in range(0, len(frames), 256):
+        mag = np.abs(np.fft.rfft(frames[start:start + 256] * window)[:, lo:hi])
+        mag = mag[mag.max(axis=1) > 1e-6]
+        spectrum += (mag ** 1.5).sum(axis=0)
+        active += len(mag)
+    chroma = (spectrum / max(active, 1)) @ weights
+    chroma /= max(chroma.sum(), 1e-12)
+    if np.ptp(chroma) < 1e-6:
+        return "", "", 0.0
+
+    # Pearson correlation with all rotations of Temperley's two profiles.
+    profiles = np.array([np.roll(profile, root) for profile in (MAJOR_PROFILE, MINOR_PROFILE)
+                         for root in range(12)])
+    profiles -= profiles.mean(axis=1, keepdims=True)
+    chroma -= chroma.mean()
+    scores = profiles @ chroma / (np.linalg.norm(profiles, axis=1) * np.linalg.norm(chroma))
+    runner, best = scores.argsort()[-2:]
+    margin = np.clip((scores[best] - scores[runner]) * 4, 0, 1)
+    confidence = np.clip(0.65 * max(0, scores[best]) + 0.35 * margin, 0, 1)
+    mode = "Major" if best < 12 else "Minor"
+    return f"{_NOTES[best % 12]} {mode}", _CAMELOT[best], round(float(confidence), 3)
 
 
 def _onsets(pcm):
@@ -361,4 +409,4 @@ def analyze_audio_file(
     label = "高" if confidence >= .72 else "中" if confidence >= .45 else "低"
     return AnalysisResult(bpm, confidence, label, _marking(bpm), candidates,
                           round(duration, 2), round(analyzed_duration, 2), offset, waveform,
-                          engine, beats, downbeats)
+                          engine, beats, downbeats, *_estimate_key(pcm))

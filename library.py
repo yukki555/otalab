@@ -143,6 +143,8 @@ def _ids(values):
 def _track(row):
     item = dict(row)
     item["tags"] = json.loads(item.pop("tags_json"))
+    item["beat_count"] = len(json.loads(item.pop("beats_json")))
+    item["downbeat_count"] = len(json.loads(item.pop("downbeats_json")))
     return item
 
 
@@ -161,6 +163,9 @@ class LibraryStore:
         self.path = Path(db_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.enricher = enricher or LocalRuleEnricher()
+        self._init_db()
+
+    def _init_db(self):
         with self._connection() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS tracks (
@@ -191,6 +196,18 @@ class LibraryStore:
                     created_at TEXT NOT NULL
                 );
             """)
+            # Serialize inspection and migration across CLI and server startups.
+            db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(tracks)")}
+            for name, definition in (
+                ("musical_key", "TEXT NOT NULL DEFAULT ''"),
+                ("camelot", "TEXT NOT NULL DEFAULT ''"),
+                ("key_confidence", "REAL NOT NULL DEFAULT 0"),
+                ("beats_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("downbeats_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE tracks ADD COLUMN {name} {definition}")
 
     @contextmanager
     def _connection(self, *, write=False):
@@ -202,7 +219,9 @@ class LibraryStore:
             yield db
 
     def upsert_from_analysis(self, result: dict, *, title: str, source_url: str = "",
-                             source_type: str = "upload", meta_artist: str = "") -> dict:
+                             source_type: str = "upload", meta_artist: str = "",
+                             musical_key: str = "", camelot: str = "", key_confidence: float = 0.0,
+                             beats: list[float] | None = None, downbeats: list[float] | None = None) -> dict:
         url = canonicalize_url(source_url) or None
         with self._connection(write=True) as db:
             old = db.execute("SELECT * FROM tracks WHERE canonical_url = ?", (url,)).fetchone()
@@ -214,6 +233,11 @@ class LibraryStore:
                           confidence_label=result.get("confidence_label", ""),
                           tempo_marking=result.get("tempo_marking", ""), duration=result.get("duration", 0),
                           beat_offset=result.get("beat_offset", 0), engine=result.get("engine", "dsp"),
+                          musical_key=result.get("musical_key", musical_key),
+                          camelot=result.get("camelot", camelot),
+                          key_confidence=result.get("key_confidence", key_confidence),
+                          beats_json=json.dumps(result.get("beats", beats) or []),
+                          downbeats_json=json.dumps(result.get("downbeats", downbeats) or []),
                           artist=artist, tags_json=json.dumps(tags, ensure_ascii=False), updated_at=_now())
             if old:
                 for field in ("artist", "tags", "bpm"):
@@ -260,6 +284,22 @@ class LibraryStore:
                 raise ValueError("Missing edits")
             return self._update(db, track_id, fields)
 
+    def find_by_canonical_url(self, canonical_url: str) -> dict | None:
+        with self._connection() as db:
+            row = db.execute("SELECT * FROM tracks WHERE canonical_url = ?", (canonical_url,)).fetchone()
+            return _track(row) if row else None
+
+    def get_track_markers_data(self, track_id: int) -> dict | None:
+        with self._connection() as db:
+            row = db.execute("""SELECT title, bpm, duration, beat_offset, beats_json, downbeats_json
+                                FROM tracks WHERE id = ?""", (track_id,)).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        data["beats"] = json.loads(data.pop("beats_json"))
+        data["downbeats"] = json.loads(data.pop("downbeats_json"))
+        return data
+
     def list_tracks(self, artist=None, tag=None, q=None, bpm_min=None, bpm_max=None, sort="updated_desc"):
         order = {"updated_desc": "updated_at DESC", "bpm_asc": "bpm ASC", "bpm_desc": "bpm DESC",
                  "title_asc": "title COLLATE NOCASE ASC"}.get(sort)
@@ -279,7 +319,8 @@ class LibraryStore:
                 if tag and tag not in item["tags"]:
                     continue
                 if needle and not any(needle in text.casefold()
-                                      for text in (item["title"], item["artist"], *item["tags"])):
+                                      for text in (item["title"], item["artist"], item["musical_key"],
+                                                   item["camelot"], *item["tags"])):
                     continue
                 items.append(item)
         return items
@@ -366,7 +407,8 @@ class LibraryStore:
         output = io.StringIO()
         output.write("\ufeff")
         columns = ("id", "title", "artist", "bpm", "detected_bpm", "confidence", "tags",
-                   "canonical_url", "source_type", "duration", "engine", "updated_at")
+                   "canonical_url", "source_type", "duration", "engine", "updated_at",
+                   "musical_key", "camelot", "key_confidence", "beat_count", "downbeat_count")
         writer = csv.DictWriter(output, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
         for item in self.list_tracks():

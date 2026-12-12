@@ -20,8 +20,9 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import webbrowser
 
 from bpm_engine import analyze_audio_file, AudioAnalysisError, check_beat_this, check_ffmpeg
-from library import LibraryStore
-from url_fetcher import (FetchedAudio, fetch_audio_from_url, find_yt_dlp,
+from library import LibraryStore, canonicalize_url
+from markers import export_markers_csv, export_markers_edl
+from url_fetcher import (FetchedAudio, fetch_audio_from_url, find_yt_dlp, resolve_playlist_urls,
                          MAX_BYTES, ROOT, UrlFetchError)
 
 STATIC = ROOT / "static"
@@ -69,6 +70,70 @@ class AudioCache:
 CACHE = AudioCache()
 LIBRARY = LibraryStore()
 atexit.register(CACHE.clear)
+
+
+def _analyze_and_save(audio, title=""):
+    result = asdict(analyze_audio_file(audio.file_path))
+    saved = LIBRARY.upsert_from_analysis(result, title=title or audio.title, source_url=audio.source_url,
+                                         source_type=audio.source_type, meta_artist=audio.meta_artist)
+    return result, saved
+
+
+class ImportJobManager:
+    def __init__(self):
+        self.jobs = {}
+        self.lock = threading.Lock()
+
+    def start(self, items, skip_existing):
+        job_id = secrets.token_urlsafe(16)
+        response = dict(job_id=job_id, status="running", total=len(items))
+        job = dict(response, done=0, succeeded=0, skipped=0, failed=0, current_title="", results=[])
+        with self.lock:
+            if len(self.jobs) >= 8:
+                oldest = next((k for k, v in self.jobs.items() if v["status"] == "done"), None)
+                if oldest is None:
+                    raise UrlFetchError("导入任务繁忙，请稍后重试。", 429)
+                del self.jobs[oldest]
+            self.jobs[job_id] = job
+        threading.Thread(target=self._run, args=(job, items, skip_existing), daemon=True).start()
+        return response
+
+    def get(self, job_id):
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if not job:
+                raise UrlFetchError("未找到导入任务。", 404)
+            return dict(job, results=job["results"].copy())
+
+    def _run(self, job, items, skip_existing):
+        for item in items:
+            url = item["url"]
+            title = item.get("title") or url
+            with self.lock:
+                job["current_title"] = title
+            try:
+                saved = LIBRARY.find_by_canonical_url(canonicalize_url(url)) if skip_existing else None
+                status = "skipped" if saved else "succeeded"
+                if not saved:
+                    audio = fetch_audio_from_url(url)
+                    try:
+                        _, saved = _analyze_and_save(audio, item.get("title"))
+                    finally:
+                        shutil.rmtree(audio.temp_dir)
+                result = dict(url=url, title=saved["title"], status=status, record_id=saved["id"],
+                              bpm=saved["bpm"], musical_key=saved["musical_key"], camelot=saved["camelot"])
+            except Exception as exc:
+                message = str(exc) if isinstance(exc, (UrlFetchError, AudioAnalysisError)) else "导入失败。"
+                result = dict(url=url, title=title, status="failed", error=message)
+            with self.lock:
+                job["results"].append(result)
+                job[result["status"]] += 1
+                job["done"] += 1
+                if job["done"] == job["total"]:
+                    job.update(status="done", current_title="")
+
+
+JOBS = ImportJobManager()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -152,6 +217,24 @@ class Handler(BaseHTTPRequestHandler):
             self._headers(200, mime + "; charset=utf-8", len(payload),
                           **{"Content-Disposition": f'attachment; filename="tempopulse-library.{fmt}"'})
             return self.wfile.write(payload)
+        markers = re.fullmatch(r"/api/library/([0-9]+)/markers", path)
+        if markers and method == "GET":
+            track_id = int(markers[1])
+            data = LIBRARY.get_track_markers_data(track_id)
+            if data is None:
+                raise UrlFetchError("曲目不存在。", 404)
+            fmt = query.get("format", ["csv"])[-1]
+            fps = float(query.get("fps", ["30"])[-1])
+            only = query.get("downbeats_only", ["0"])[-1].lower()
+            if (fmt not in ("csv", "edl") or not math.isfinite(fps) or round(fps) < 1
+                    or only not in ("0", "1", "true", "false")):
+                raise UrlFetchError("请检查标记格式、帧率和首拍选项。")
+            export = export_markers_csv if fmt == "csv" else export_markers_edl
+            payload = export(**data, fps=fps, downbeats_only=only in ("1", "true")).encode()
+            mime = "text/csv" if fmt == "csv" else "text/plain"
+            self._headers(200, mime + "; charset=utf-8", len(payload),
+                          **{"Content-Disposition": f'attachment; filename="markers-{track_id}.{fmt}"'})
+            return self.wfile.write(payload)
         record = re.fullmatch(r"/api/library/([0-9]+)", path)
         if record and method in ("PATCH", "DELETE"):
             track_id = int(record[1])
@@ -189,6 +272,8 @@ class Handler(BaseHTTPRequestHandler):
         raise UrlFetchError("未找到接口。", 404)
 
     def _get(self, path):
+        if path.startswith("/api/jobs/"):
+            return self._json(JOBS.get(path.removeprefix("/api/jobs/")))
         if path == "/api/health":
             return self._json({"ok": True, "ffmpeg": check_ffmpeg(),
                                "yt_dlp": find_yt_dlp() is not None, "beat_this": check_beat_this()})
@@ -280,6 +365,28 @@ class Handler(BaseHTTPRequestHandler):
             raise
 
     def _post(self, path):
+        if path == "/api/playlist/resolve":
+            data = self._library_body("url", "limit")
+            limit = data.get("limit", 30)
+            if type(limit) is not int:
+                raise ValueError
+            playlist = resolve_playlist_urls(data.get("url"), max_items=max(1, min(limit, 50)))
+            for item in playlist["items"]:
+                canonical = canonicalize_url(item["url"])
+                saved = LIBRARY.find_by_canonical_url(canonical)
+                item.update(canonical_url=canonical, already_in_library=bool(saved),
+                            record_id=saved["id"] if saved else None, bpm=saved["bpm"] if saved else None)
+            return self._json(playlist)
+        if path == "/api/playlist/import":
+            data = self._library_body("items", "skip_existing")
+            items, skip = data.get("items"), data.get("skip_existing", True)
+            if not isinstance(items, list) or not 1 <= len(items) <= 50 or type(skip) is not bool:
+                raise UrlFetchError("请选择 1 至 50 首曲目。")
+            for item in items:
+                if (not isinstance(item, dict) or not isinstance(item.get("url"), str)
+                        or not canonicalize_url(item["url"]) or not isinstance(item.get("title", ""), str)):
+                    raise ValueError
+            return self._json(JOBS.start(items, skip), 202)
         if path == "/api/analyze-url":
             data = json.loads(self._body(16384))
             if not isinstance(data, dict):
@@ -290,9 +397,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             raise UrlFetchError("未找到接口。", 404)
         try:
-            result = asdict(analyze_audio_file(audio.file_path))
-            saved = LIBRARY.upsert_from_analysis(result, title=audio.title, source_url=audio.source_url,
-                                                 source_type=audio.source_type, meta_artist=audio.meta_artist)
+            result, saved = _analyze_and_save(audio)
             token = CACHE.add(audio)
         except BaseException:
             shutil.rmtree(audio.temp_dir, ignore_errors=True)
