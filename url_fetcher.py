@@ -2,6 +2,8 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import html
+from http.client import HTTPException
 import ipaddress
 import json
 import math
@@ -20,7 +22,7 @@ import tempfile
 import threading
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit, urlunsplit
 from urllib import request
 
 ROOT = Path(__file__).resolve().parent
@@ -47,6 +49,10 @@ class UrlFetchError(Exception):
     def __init__(self, message, status_code=400):
         super().__init__(message)
         self.status_code = status_code
+
+
+class DownloadError(UrlFetchError):
+    """Bilibili search validation or upstream request failure."""
 
 
 def _is_ip_literal(host):
@@ -149,6 +155,151 @@ class _PublicHTTP(request.HTTPHandler, request.HTTPSHandler):
             conn._create_connection = lambda *a: _connect(*a, allow_private=self.allow_private)
             return conn
         return super().do_open(checked_connection, req, **kwargs)
+
+
+_BILI_SPI_CACHE = {}
+_BILI_SPI_LOCK = threading.Lock()
+_BILI_SEARCH_CACHE = {}
+_BILI_SEARCH_LOCK = threading.Lock()
+
+
+def _bili_json(opener, path, referer, cookie=None):
+    req = request.Request("https://api.bilibili.com" + path,
+                          headers={"User-Agent": USER_AGENT, "Referer": referer})
+    if cookie:
+        req.add_unredirected_header("Cookie", cookie)
+    try:
+        with opener.open(req, timeout=10) as response:
+            payload = json.load(response)
+    except HTTPError as exc:
+        exc.close()
+        if exc.code == 412:
+            return {"code": -412}
+        raise DownloadError("B 站请求失败，请稍后重试。", 502) from exc
+    except (OSError, HTTPException, ValueError, UrlFetchError) as exc:
+        raise DownloadError("无法获取 B 站搜索结果，请检查网络或稍后重试。", 502) from exc
+    if not isinstance(payload, dict):
+        raise DownloadError("B 站返回的数据格式异常，请稍后重试。", 502)
+    return payload
+
+
+def _bili_cookie(opener):
+    with _BILI_SPI_LOCK:
+        if time.monotonic() >= _BILI_SPI_CACHE.get("expires", 0):
+            spi = _bili_json(opener, "/x/frontend/finger/spi", "https://www.bilibili.com/")
+            if spi.get("code") in (-352, -412):
+                return None
+            data = spi.get("data")
+            if spi.get("code") != 0 or not isinstance(data, dict) or not all(
+                    isinstance(data.get(k), str) and re.fullmatch(r"[^;\s]+", data[k]) for k in ("b_3", "b_4")):
+                raise DownloadError("无法获取 B 站访客凭证，请稍后重试。", 502)
+            _BILI_SPI_CACHE.update(b_3=data["b_3"], b_4=data["b_4"], expires=time.monotonic() + 6 * 3600)
+        return "buvid3={b_3}; buvid4={b_4}".format(**_BILI_SPI_CACHE)
+
+
+def _bili_number(value):
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _bili_duration(value):
+    match = re.fullmatch(r"(?:(\d{1,4}):)?(\d{1,4}):([0-5]?\d)", str(value).strip())
+    if not match:
+        return "", 0
+    hours, minutes, seconds = map(int, match.groups("0"))
+    total = hours * 3600 + minutes * 60 + seconds
+    hours, rest = divmod(total, 3600)
+    text = f"{rest // 60:02d}:{rest % 60:02d}"
+    return (f"{hours}:{text}" if hours else text), total
+
+
+def _bili_picture(value):
+    if not isinstance(value, str) or "\\" in value:
+        return ""
+    url = "https:" + value if value.startswith("//") else value
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if (parts.scheme == "https" and parts.username is None
+                and (host == "hdslb.com" or host.endswith(".hdslb.com"))):
+            return url
+    except ValueError:
+        pass
+    return ""
+
+
+def _bili_items(results):
+    items = []
+    for row in results:
+        if not isinstance(row, dict):
+            continue
+        bvid = row.get("bvid")
+        if not isinstance(bvid, str) or not re.fullmatch(r"BV[0-9A-Za-z]+", bvid):
+            continue
+        title = html.unescape(re.sub(r"<[^>]*>", "", str(row.get("title") or "")))
+        duration_text, duration_seconds = _bili_duration(row.get("duration"))
+        items.append(dict(bvid=bvid, url=f"https://www.bilibili.com/video/{bvid}/",
+                          title=" ".join(title.split()), author=html.unescape(str(row.get("author") or "")).strip(),
+                          pic=_bili_picture(row.get("pic")), duration_text=duration_text,
+                          duration_seconds=duration_seconds, play=_bili_number(row.get("play")),
+                          pubdate=_bili_number(row.get("pubdate"))))
+    return items
+
+
+def search_bilibili(query: str, *, order: str = "totalrank", duration: int = 0,
+                    page: int = 1, page_size: int = 12) -> dict:
+    query = query.strip() if isinstance(query, str) else ""
+    if not query or len(query) > 120:
+        raise DownloadError("请输入有效的搜索关键词。")
+    if order not in ("totalrank", "click", "pubdate"):
+        raise DownloadError("请选择有效的排序方式。")
+    if type(duration) is not int or duration not in (0, 1):
+        raise DownloadError("请选择有效的视频时长。")
+    if type(page) is not int or not 1 <= page <= 50:
+        raise DownloadError("页码应为 1 至 50 的整数。")
+    if type(page_size) is not int or not 1 <= page_size <= 20:
+        raise DownloadError("每页数量应为 1 至 20 的整数。")
+
+    key = (query, order, duration, page, page_size)
+    with _BILI_SEARCH_LOCK:
+        cached = _BILI_SEARCH_CACHE.get(key)
+        if cached and time.monotonic() < cached[0]:
+            result = cached[1]
+            return dict(result, items=[item.copy() for item in result["items"]])
+
+    opener = request.build_opener(request.ProxyHandler({}), _Redirect(False), _PublicHTTP(False))
+    params = urlencode(dict(search_type="video", keyword=query, order=order, duration=duration,
+                            page=page, page_size=page_size))
+    for attempt in range(2):
+        cookie = _bili_cookie(opener)
+        if cookie:
+            response = _bili_json(opener, "/x/web-interface/search/type?" + params,
+                                  "https://search.bilibili.com/", cookie)
+            if response.get("code") not in (-352, -412):
+                break
+        with _BILI_SPI_LOCK:
+            _BILI_SPI_CACHE.clear()
+        if attempt:
+            raise DownloadError("B 站暂时限制了搜索请求，请稍后重试。", 502)
+
+    data = response.get("data")
+    if response.get("code") != 0 or not isinstance(data, dict):
+        raise DownloadError("B 站搜索失败，请稍后重试。", 502)
+    rows = data.get("result") or []
+    if not isinstance(rows, list):
+        raise DownloadError("B 站返回的数据格式异常，请稍后重试。", 502)
+    total = _bili_number(data.get("numResults", len(rows)))
+    pages = _bili_number(data.get("numPages", (total + page_size - 1) // page_size))
+    result = dict(query=query, order=order, duration=duration, page=page, page_size=page_size,
+                  num_results=total, num_pages=pages, has_more=page < min(pages, 50), items=_bili_items(rows))
+    with _BILI_SEARCH_LOCK:
+        if key not in _BILI_SEARCH_CACHE and len(_BILI_SEARCH_CACHE) >= 64:
+            oldest = min(_BILI_SEARCH_CACHE, key=lambda k: _BILI_SEARCH_CACHE[k][0])
+            del _BILI_SEARCH_CACHE[oldest]
+        _BILI_SEARCH_CACHE[key] = (time.monotonic() + 60, result)
+    return dict(result, items=[item.copy() for item in result["items"]])
 
 
 class _MediaProxy(socketserver.StreamRequestHandler):

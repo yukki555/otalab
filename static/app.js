@@ -39,6 +39,7 @@ async function health() {
 health();
 
 function activate(tab) {
+  closePreview();
   for (const item of tabs) {
     const selected = item === tab;
     item.setAttribute('aria-selected', selected);
@@ -69,7 +70,8 @@ $('retry').onclick = () => {
   if (!$('url-panel').hidden) {
     input.focus();
     input.select();
-  } else if (!$('playlist-panel').hidden) $('playlist-input').focus();
+  } else if (!$('search-panel').hidden) biliInput.focus();
+  else if (!$('playlist-panel').hidden) $('playlist-input').focus();
   else if (!$('upload-panel').hidden) $('choose').focus();
   else $('tap-pad').focus();
 };
@@ -84,7 +86,9 @@ $('clear').onclick = () => {
 };
 $('url-panel').onsubmit = event => {
   event.preventDefault();
-  const url = input.value.trim();
+  analyzeUrl(input.value.trim());
+};
+function analyzeUrl(url) {
   if (!url) return showError('请先粘贴歌曲网址。');
   try {
     const parsed = new URL(url);
@@ -95,8 +99,8 @@ $('url-panel').onsubmit = event => {
   } catch {
     return showError('请输入有效的 HTTP 或 HTTPS 网址。');
   }
-  analyze('url', {'Content-Type': 'application/json'}, JSON.stringify({url}));
-};
+  return analyze('url', {'Content-Type': 'application/json'}, JSON.stringify({url}));
+}
 $('choose').onclick = () => $('file-input').click();
 $('file-input').onchange = event => {
   upload(event.target.files[0]);
@@ -121,7 +125,8 @@ function upload(file) {
 }
 function loading(value) {
   busy = value;
-  for (const control of [input, $('clear'), $('choose'), $('file-input'), $('analyze-url-btn'), ...tabs]) {
+  for (const control of [input, $('clear'), $('choose'), $('file-input'), $('analyze-url-btn'),
+    $('preview-analyze'), $('bili-expand-results'), ...tabs]) {
     control.disabled = value;
   }
   $('loading').hidden = !value;
@@ -187,17 +192,18 @@ function formatTime(seconds) {
   const pad = num => String(Math.floor(num)).padStart(2, '0');
   return pad(seconds / 60) + ':' + pad(seconds % 60);
 }
+function selectSavedTrack(item) {
+  if (busy) return;
+  const analysis = sessions.get(item.id) || {
+    ...item, record_id: item.id, bpm: item.detected_bpm, candidates: []
+  };
+  selectTrack(analysis, item);
+}
 function renderHistory(items) {
   $('history').hidden = !items.length;
   $('recent').replaceChildren(...items.slice(0, 5).map(item => {
     const entry = element('div', 'recent-entry');
-    const button = action('', () => {
-      if (busy) return;
-      const analysis = sessions.get(item.id) || {
-        ...item, record_id: item.id, bpm: item.detected_bpm, candidates: []
-      };
-      selectTrack(analysis, item);
-    });
+    const button = action('', () => selectSavedTrack(item));
     button.title = item.title;
     button.append(element('span', '', item.title), element('b', '', item.bpm.toFixed(1) + ' BPM'));
     entry.append(button);
@@ -500,7 +506,7 @@ $('loop-clear').onclick = () => { loopA = loopB = null; updateLoop(); };
 document.addEventListener('keydown', event => {
   if (event.defaultPrevented || $('detector-view').hidden || $('result-stage').hidden || !track?.audio_url ||
       event.ctrlKey || event.metaKey || event.altKey || event.repeat ||
-      event.target.closest?.('input,textarea,select,[contenteditable]')) return;
+      event.target.closest?.('input,textarea,select,[contenteditable],#search-panel,#video-preview-popover')) return;
   const id = {
     Space: $('tap-panel').hidden && 'play-btn',
     ArrowLeft: event.shiftKey ? 'step-prev-frame' : 'step-prev-beat',
@@ -772,6 +778,7 @@ $('count-in-toggle').onclick = () => {
   if (!countInEnabled) cancelCountIn();
 };
 async function playMedia() {
+  closePreview();
   try {
     await activeMedia().play();
   } catch (error) {
@@ -805,6 +812,7 @@ async function startCountIn() {
 $('play-btn').onclick = async () => {
   const media = activeMedia();
   if (countIn || !media.paused) return stopPlayback();
+  closePreview();
   try {
     if (countInEnabled) {
       if (loopEnabled) media.currentTime = loopA;
@@ -1231,6 +1239,162 @@ async function request(path, method = 'GET', body) {
   if (!response.ok) throw new Error(data.error || '请重试。');
   return data;
 }
+const biliInput = $('bili-search-input');
+const biliStatus = $('bili-search-status');
+const biliResults = $('bili-results');
+const biliCollapsed = $('bili-results-collapsed');
+const biliMore = $('bili-load-more');
+let biliQuery = '', biliPage = 0, biliVersion = 0;
+const biliItems = [];
+
+function foldBiliResults(fold) {
+  const collapsed = fold && biliItems.length > 0;
+  biliCollapsed.hidden = !collapsed;
+  biliStatus.hidden = collapsed;
+  $('bili-results-body').hidden = collapsed || (!biliItems.length && biliMore.hidden);
+  if (collapsed) {
+    biliCollapsed.querySelector('span').textContent =
+      '已收起 B 站搜索“' + biliQuery + '”的 ' + biliItems.length + ' 条结果';
+  }
+}
+$('bili-expand-results').onclick = () => foldBiliResults(false);
+
+async function analyzeFromPreview(url) {
+  if (busy) return;
+  switchView($('detector-tab'));
+  foldBiliResults(true);
+  input.value = url;
+  input.oninput();
+  const analysis = analyzeUrl(url);
+  $('loading').scrollIntoView({block: 'nearest', behavior: 'smooth'});
+  const result = await analysis;
+  $(result ? 'result-stage' : 'error').scrollIntoView({behavior: 'smooth', block: 'start'});
+}
+async function openBiliRecord(id) {
+  if (busy) return;
+  closePreview();
+  const lookup = () => library.items.find(item => item.id === id);
+  if (!lookup()) {
+    try {
+      await refreshLibrary();
+    } catch (error) {
+      return showError(error.message);
+    }
+  }
+  const item = lookup();
+  if (!item) return showError('曲库中已找不到这条记录。');
+  foldBiliResults(true);
+  selectSavedTrack(item);
+  $('result-stage').scrollIntoView({behavior: 'smooth', block: 'start'});
+}
+function biliCard(item) {
+  const card = element('article', 'bili-card');
+  const preview = event => {
+    openPreview(thumb);
+    if (!event.detail) $('preview-analyze').focus();
+  };
+  const thumb = action('', preview, 'bili-thumb');
+  thumb.setAttribute('aria-label', '预览 ' + item.title);
+  attachPreview(thumb, item.url, item.title);
+  if (item.pic) {
+    const img = element('img');
+    img.alt = '';
+    img.referrerPolicy = 'no-referrer';
+    img.loading = 'lazy';
+    img.onerror = () => img.remove();
+    img.src = item.pic;
+    thumb.append(img);
+  }
+  if (item.duration_text) thumb.append(element('span', 'bili-duration', item.duration_text));
+  const info = element('div', 'bili-info');
+  const title = element('h3', '', item.title);
+  title.title = item.title;
+  const plays = item.play >= 10000 ? (item.play / 10000).toFixed(1) + '万' : item.play;
+  const meta = element('div', 'bili-meta');
+  meta.append(element('span', '', item.author), element('span', '', plays + ' 播放'));
+  info.append(title, meta);
+  const saved = item.saved_record;
+  const actions = element('div', 'bili-actions');
+  actions.append(action('预览', preview));
+  if (saved) {
+    info.append(element('span', 'bili-saved', '已存 · ' + saved.bpm.toFixed(1) + ' BPM'));
+    actions.append(action('打开已存', () => openBiliRecord(saved.id)));
+  }
+  actions.append(action(saved ? '重测' : '测速', () => analyzeFromPreview(item.url), 'primary'));
+  card.append(thumb, info, actions);
+  return card;
+}
+function updateBiliRecords() {
+  if (!biliItems.length) return;
+  const byUrl = new Map(library.items.map(item => [item.canonical_url, item]));
+  biliItems.forEach((item, index) => {
+    const saved = byUrl.get(item.url);
+    if (saved?.id === item.saved_record?.id && saved?.bpm === item.saved_record?.bpm) return;
+    item.saved_record = saved;
+    biliResults.children[index].replaceWith(biliCard(item));
+  });
+}
+async function searchBili(query, page = 1) {
+  const version = ++biliVersion;
+  if (page === 1) {
+    closePreview();
+    biliQuery = query;
+    biliItems.length = 0;
+    biliResults.replaceChildren();
+    biliMore.hidden = true;
+    foldBiliResults(false);
+  }
+  if (!query) {
+    biliStatus.textContent = '';
+    return;
+  }
+  const params = new URLSearchParams({q: query, page,
+    order: $('bili-order').querySelector('[aria-pressed="true"]').value,
+    duration: $('bili-duration').querySelector('[aria-pressed="true"]').value});
+  biliMore.disabled = true;
+  biliStatus.textContent = page === 1 ? '正在搜索 B 站…' : '正在加载更多…';
+  try {
+    const data = await request('/api/search/bilibili?' + params);
+    if (version !== biliVersion) return;
+    biliPage = data.page;
+    biliItems.push(...data.items);
+    biliResults.append(...data.items.map(biliCard));
+    biliMore.hidden = !data.has_more;
+    foldBiliResults(!biliCollapsed.hidden);
+    biliStatus.textContent = biliItems.length ? '已显示 ' + biliItems.length + ' 条结果' : '未找到相关视频。';
+  } catch (error) {
+    if (version === biliVersion) biliStatus.textContent = '搜索失败。' + error.message;
+  } finally {
+    if (version === biliVersion) biliMore.disabled = false;
+  }
+}
+$('bili-search-form').onsubmit = event => {
+  event.preventDefault();
+  const query = biliInput.value.trim();
+  if (!query) return showError('请输入有效的搜索关键词。');
+  searchBili(query);
+};
+biliInput.oninput = () => {
+  $('bili-search-clear').hidden = !biliInput.value;
+  $('error').hidden = true;
+  if (!biliInput.value) searchBili('');
+};
+$('bili-search-clear').onclick = () => {
+  biliInput.value = '';
+  biliInput.oninput();
+  biliInput.focus();
+};
+for (const group of [$('bili-order'), $('bili-duration')]) {
+  for (const button of group.children) {
+    button.onclick = () => {
+      if (button.getAttribute('aria-pressed') === 'true') return;
+      for (const choice of group.children) choice.setAttribute('aria-pressed', choice === button);
+      if (biliQuery) searchBili(biliQuery);
+    };
+  }
+}
+biliMore.onclick = () => searchBili(biliQuery, biliPage + 1);
+
 const playlistInput = $('playlist-input');
 const playlistStatus = $('playlist-status');
 const playlistProgress = $('playlist-progress');
@@ -1339,6 +1503,7 @@ async function refreshLibrary() {
   if (version !== refreshVersion) return;
   closePreview();
   library = data;
+  updateBiliRecords();
   $('library-error').hidden = true;
   $('library-count').textContent = data.facets.total;
   renderHistory(data.items);
@@ -1433,11 +1598,11 @@ function applyFilters() {
   renderLibrary();
 }
 function resetFilters() {
-  $('search').value = artistFilter = tagFilter = '';
+  $('library-search').value = artistFilter = tagFilter = '';
   bandIndex = 0;
   applyFilters();
 }
-$('search').oninput = applyFilters;
+$('library-search').oninput = applyFilters;
 $('sort').onchange = renderLibrary;
 
 function renderLibrary() {
@@ -1467,7 +1632,7 @@ function renderLibrary() {
     button.append(element('b', '', count));
     return button;
   }));
-  const q = $('search').value.trim().toLowerCase();
+  const q = $('library-search').value.trim().toLowerCase();
   const [, min, max] = bands[bandIndex];
   const matches = items.filter(item =>
     (!artistFilter || item.artist === artistFilter) && (!tagFilter || item.tags.includes(tagFilter)) &&
@@ -1705,17 +1870,18 @@ function videoLink(item, text) {
   const link = element('a', 'video-link', text || label + ' ↗');
   Object.assign(link, {href: url, target: '_blank', rel: 'noopener noreferrer', title: url});
   link.setAttribute('aria-label', '原视频 ↗ ' + label);
-  if (preview) {
-    link.dataset.previewUrl = url;
-    link.dataset.title = item.title;
-    link.onmouseenter = () => {
-      clearTimeout(closeTimer);
-      clearTimeout(openTimer);
-      openTimer = setTimeout(() => openPreview(link), 300);
-    };
-    link.onmouseleave = deferClose;
-  }
+  if (preview) attachPreview(link, url, item.title);
   return link;
+}
+function attachPreview(link, url, title) {
+  link.dataset.previewUrl = url;
+  link.dataset.title = title;
+  link.onmouseenter = () => {
+    clearTimeout(closeTimer);
+    clearTimeout(openTimer);
+    openTimer = setTimeout(() => openPreview(link), 300);
+  };
+  link.onmouseleave = deferClose;
 }
 function deferClose() {
   clearTimeout(openTimer);
@@ -1739,7 +1905,7 @@ function closePreview() {
 function positionPreview() {
   if (!previewTrigger) return;
   if (!previewTrigger.isConnected) return closePreview();
-  const rect = previewTrigger.getBoundingClientRect();
+  const rect = (previewTrigger.closest('.bili-card') || previewTrigger).getBoundingClientRect();
   const {width, height} = popover.getBoundingClientRect();
   const below = rect.bottom + 8;
   const above = rect.top - height - 8;
@@ -1750,6 +1916,7 @@ function positionPreview() {
 function openPreview(link) {
   const preview = resolveVideoPreview(link.dataset.previewUrl);
   if (!preview || !link.isConnected) return;
+  if (!activeMedia().paused || countIn) stopPlayback();
   clearTimeout(closeTimer);
   clearTimeout(openTimer);
   if (previewTrigger === link) return;
@@ -1778,6 +1945,7 @@ popover.onmouseenter = () => {
 };
 popover.onmouseleave = deferClose;
 $('preview-close').onclick = closePreview;
+$('preview-analyze').onclick = () => analyzeFromPreview(previewTrigger.dataset.previewUrl);
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape') return;
   if (document.body.classList.contains('immersive-practice')) setImmersive(false);

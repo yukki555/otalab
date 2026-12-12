@@ -11,6 +11,7 @@
 <body>
   <svg class="sprites" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
     <symbol id="link" viewBox="0 0 24 24"><path d="M10 7 13 4a5 5 0 0 1 7 7l-3 3M14 17l-3 3a5 5 0 0 1-7-7l3-3M8 16l8-8"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></symbol>
     <symbol id="file" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h5l3 4h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7h10"/></symbol>
     <symbol id="pulse" viewBox="0 0 24 24"><path d="M2 10v4m4-8v12m4-16v20m4-14v8m4-11v14m4-9v4"/></symbol>
     <symbol id="tap" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r="9"/></symbol>
@@ -36,6 +37,7 @@
     <section class="panel input-panel" id="input-panel" aria-label="音频输入">
       <div role="tablist" aria-label="输入方式">
         <button id="url-tab" role="tab" aria-selected="true" aria-controls="url-panel"><svg><use href="#link"/></svg>输入网址</button>
+        <button id="search-tab" role="tab" aria-selected="false" aria-controls="search-panel" tabindex="-1"><svg><use href="#search"/></svg>搜 B 站</button>
         <button id="playlist-tab" role="tab" aria-selected="false" aria-controls="playlist-panel" tabindex="-1"><svg viewBox="0 0 24 24"><path d="M3 5h18M3 11h10M3 17h8M17 11v10m-5-5h10"/></svg>合集导入</button>
         <button id="upload-tab" role="tab" aria-selected="false" aria-controls="upload-panel" tabindex="-1"><svg><use href="#file"/></svg>本地音频</button>
         <button id="tap-tab" role="tab" aria-selected="false" aria-controls="tap-panel" tabindex="-1"><svg><use href="#tap"/></svg>手动打拍</button>
@@ -51,6 +53,35 @@
         </div>
         <p id="url-help">支持 MP3/WAV/FLAC 等直链及常见视频/音乐网页，单文件上限 50MB</p>
       </form>
+      <div id="search-panel" role="tabpanel" aria-labelledby="search-tab" hidden>
+        <form class="url-row" id="bili-search-form">
+          <div class="field">
+            <input id="bili-search-input" aria-label="B 站搜索关键词" placeholder="输入歌名、艺人或视频关键词" maxlength="120" autocomplete="off" required>
+            <button id="bili-search-clear" type="button" aria-label="清空搜索" hidden>×</button>
+          </div>
+          <button class="primary" type="submit"><svg><use href="#search"/></svg>搜索</button>
+        </form>
+        <div class="wrap bili-filters">
+          <div class="segments" id="bili-order" role="group" aria-label="结果排序">
+            <button value="totalrank" aria-pressed="true">综合</button>
+            <button value="click" aria-pressed="false">最多播放</button>
+            <button value="pubdate" aria-pressed="false">最新发布</button>
+          </div>
+          <div class="segments" id="bili-duration" role="group" aria-label="视频时长">
+            <button value="0" aria-pressed="true">全部时长</button>
+            <button value="1" aria-pressed="false">10 分钟内</button>
+          </div>
+        </div>
+        <p id="bili-search-status" role="status"></p>
+        <div id="bili-results-collapsed" hidden>
+          <span></span>
+          <button id="bili-expand-results" aria-controls="bili-results-body">展开结果</button>
+        </div>
+        <div id="bili-results-body" hidden>
+          <div id="bili-results"></div>
+          <button id="bili-load-more" hidden>加载更多</button>
+        </div>
+      </div>
       <div id="playlist-panel" role="tabpanel" aria-labelledby="playlist-tab" hidden>
         <form id="playlist-form" class="url-row">
           <div class="field">
@@ -275,7 +306,7 @@
       <section class="panel" aria-label="曲目列表">
         <div class="toolbar">
           <div class="wrap tools">
-            <input type="search" id="search" aria-label="搜索歌名、艺人、标签、调性或 Camelot" placeholder="搜索歌名、艺人、标签或调性...">
+            <input type="search" id="library-search" aria-label="搜索歌名、艺人、标签、调性或 Camelot" placeholder="搜索歌名、艺人、标签或调性...">
             <select id="sort" aria-label="排序">
               <option value="updated_desc">最新保存</option>
               <option value="bpm_asc">BPM 从低到高</option>
@@ -300,6 +331,7 @@
   <div id="video-preview-popover" role="dialog" aria-label="视频预览" hidden>
     <div class="preview-bar">
       <b id="preview-title"></b><span>静音预览</span>
+      <button id="preview-analyze">直接测速</button>
       <a id="preview-open" target="_blank" rel="noopener noreferrer">打开原页 ↗</a>
       <button id="preview-close" aria-label="关闭预览">×</button>
     </div>

@@ -14,7 +14,8 @@ import tempfile
 from threading import Event, Thread
 import time
 from types import SimpleNamespace
-from urllib.parse import quote
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, quote, urlsplit
 import wave
 
 import numpy as np
@@ -507,6 +508,123 @@ def test_cleanup_stale_temp_dirs(folder):
 
 
 BV_URL = "https://www.bilibili.com/video/BV1hFhVzUEmK/"
+
+
+@pytest.fixture
+def bili(monkeypatch):
+    state = SimpleNamespace(spi=0, requests=[], cookies=[], failures=[], now=0)
+    rows = [
+        {"bvid": "BV1hFhVzUEmK", "title": '  <em class="keyword">夜曲</em>  &amp;\n Live ',
+         "author": " A &amp; B ", "duration": "3:59", "pic": "//i0.hdslb.com/cover.jpg",
+         "play": "12345", "pubdate": 1700000000},
+        {"bvid": "BV2", "duration": "8:6", "pic": "https://evilhdslb.com/x", "play": -3, "pubdate": "bad"},
+        {"bvid": "BV3", "duration": "1:02:05", "pic": "https://hdslb.com/a"},
+        {"bvid": "BV4", "pic": "http://i0.hdslb.com/b"},
+        {"bvid": "BV5", "pic": "https://i0.hdslb.com.evil.test/c"},
+        {"bvid": "BVbad/id"}, {"bvid": None}, {"bvid": "av123"},
+    ]
+
+    def respond(req, timeout):
+        parts = urlsplit(req.full_url)
+        assert timeout == 10 and parts.hostname == "api.bilibili.com" and parts.scheme == "https"
+        assert "Mozilla" in req.get_header("User-agent")
+        if parts.path == "/x/frontend/finger/spi":
+            assert req.get_header("Referer") == "https://www.bilibili.com/"
+            state.spi += 1
+            data = {"b_3": f"a{state.spi}", "b_4": f"b{state.spi}"}
+        else:
+            assert parts.path == "/x/web-interface/search/type"
+            assert req.get_header("Referer") == "https://search.bilibili.com/"
+            state.requests.append(parse_qs(parts.query))
+            state.cookies.append(req.get_header("Cookie"))
+            if state.failures:
+                code = state.failures.pop(0)
+                if code > 0:
+                    raise HTTPError(req.full_url, code, "blocked", {}, BytesIO())
+                return BytesIO(json.dumps({"code": code}).encode())
+            data = {"result": rows, "numResults": 36, "numPages": 3}
+        return BytesIO(json.dumps({"code": 0, "data": data}).encode())
+
+    monkeypatch.setattr(fetcher, "_BILI_SPI_CACHE", {})
+    monkeypatch.setattr(fetcher, "_BILI_SEARCH_CACHE", {})
+    monkeypatch.setattr(fetcher, "time", SimpleNamespace(monotonic=lambda: state.now))
+    monkeypatch.setattr(fetcher.request, "build_opener", lambda *args: SimpleNamespace(open=respond))
+    return state
+
+
+def test_bilibili_search_and_retry(bili):
+    bili.failures = [-352]
+    result = fetcher.search_bilibili(" 夜曲 & Live ")
+    assert bili.cookies == ["buvid3=a1; buvid4=b1", "buvid3=a2; buvid4=b2"]
+    assert bili.requests == [dict(search_type=["video"], keyword=["夜曲 & Live"], order=["totalrank"],
+                                  duration=["0"], page=["1"], page_size=["12"])] * 2
+    assert result["query"] == "夜曲 & Live" and result["has_more"] and result["num_results"] == 36
+    items = result["items"]
+    assert [i["bvid"] for i in items] == ["BV1hFhVzUEmK", "BV2", "BV3", "BV4", "BV5"]
+    assert items[0] == dict(bvid="BV1hFhVzUEmK", url=BV_URL, title="夜曲 & Live", author="A & B",
+                            pic="https://i0.hdslb.com/cover.jpg", duration_text="03:59",
+                            duration_seconds=239, play=12345, pubdate=1700000000)
+    assert [(i["duration_text"], i["duration_seconds"]) for i in items[1:3]] == [("08:06", 486), ("1:02:05", 3725)]
+    assert [i["pic"] for i in items[1:]] == ["", "https://hdslb.com/a", "", ""]
+    assert items[1]["play"] == items[1]["pubdate"] == 0
+    bili.now = 59
+    assert fetcher.search_bilibili(result["query"]) == result and len(bili.requests) == 2
+    bili.now = 60
+    assert fetcher.search_bilibili(result["query"]) == result and len(bili.requests) == 3
+    assert bili.spi == 2
+    bili.failures = [412]
+    assert not fetcher.search_bilibili(result["query"], page=3)["has_more"]
+    assert bili.cookies[-2:] == ["buvid3=a2; buvid4=b2", "buvid3=a3; buvid4=b3"]
+    bili.now += 6 * 3600
+    fetcher.search_bilibili("other")
+    assert bili.spi == 4
+    bili.failures = [-412, 412]
+    with pytest.raises(fetcher.DownloadError, match="稍后重试"):
+        fetcher.search_bilibili("blocked")
+    assert len(bili.requests) == 8 and bili.spi == 5
+
+
+def test_bilibili_search_api_and_csp(api, bili):
+    endpoint = "/api/search/bilibili?"
+    for query in ("", "q=%20", "q=" + "a" * 121, "q=x&order=bad", "q=x&duration=2",
+                  "q=x&page=0", "q=x&page=51", "q=x&page_size=21", "q=x&page_size=no"):
+        status, data, _ = api(endpoint + query)
+        assert status == 400 and data["error"]
+    assert not bili.requests
+    path = endpoint + "q=music&order=pubdate&duration=1&page=2&page_size=8"
+    status, data, headers = api(path)
+    assert status == 200 and data["items"][0]["saved_record"] is None
+    assert "img-src 'self' data: https://*.hdslb.com;" in headers["Content-Security-Policy"]
+    assert (data["order"], data["duration"], data["page"], data["page_size"]) == ("pubdate", 1, 2, 8)
+    saved = server.LIBRARY.upsert_from_analysis({"bpm": 165}, title="曲名", source_url=BV_URL + "?p=1",
+                                                meta_artist="艺人", musical_key="A Minor", camelot="8A")
+    items = api(path)[1]["items"]
+    assert items[0]["saved_record"] == dict(id=saved["id"], bpm=165, title="曲名", artist="艺人",
+                                           musical_key="A Minor", camelot="8A")
+    assert items[1]["saved_record"] is None and len(bili.requests) == 1
+    assert "saved_record" not in fetcher.search_bilibili("music", order="pubdate", duration=1,
+                                                        page=2, page_size=8)["items"][0]
+    bili.failures = [503]
+    status, data, _ = api(endpoint + "q=other")
+    assert status == 502 and data["error"]
+
+
+def test_cli_search_and_schema(folder, capsys, bili):
+    db = folder / "library.db"
+    saved = LibraryStore(db).upsert_from_analysis({"bpm": 165}, title="曲名", source_url=BV_URL)
+    args = ("--db", db, "search", "夜曲")
+    result = cli_json(capsys, *args, "--source", "bilibili", "--order", "click",
+                      "--duration", "under10", "--page", 2, "--limit", 6)
+    assert result["ok"] and result["items"][0]["saved_record"]["id"] == saved["id"]
+    assert result["items"][1]["saved_record"] is None
+    assert bili.requests[-1] == dict(search_type=["video"], keyword=["夜曲"], order=["click"],
+                                     duration=["1"], page=["2"], page_size=["6"])
+    assert cli_json(capsys, *args)["duration"] == 0
+    schema = cli_json(capsys, "schema")["commands"]["search"]
+    assert schema["arguments"]["--limit"]["default"] == 12 and "items" in schema["output"]
+    cli_json(capsys, *args, "--order", "wrong", code=2)
+    bili.failures = [503]
+    assert cli_json(capsys, *args, "--page", 3, code=3)["error_type"] == "url_fetch_error"
 
 
 def test_canonical_urls_and_platforms():

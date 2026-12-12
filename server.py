@@ -19,6 +19,7 @@ import threading
 from urllib.parse import parse_qs, unquote, urlsplit
 import webbrowser
 
+import url_fetcher
 from bpm_engine import analyze_audio_file, AudioAnalysisError, check_beat_this, check_ffmpeg
 from library import LibraryStore, canonicalize_url
 from markers import export_markers_csv, export_markers_edl
@@ -150,7 +151,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Security-Policy",
-                         "default-src 'self'; img-src 'self' data:; media-src 'self' https: http:; "
+                         "default-src 'self'; img-src 'self' data: https://*.hdslb.com; media-src 'self' https: http:; "
                          "frame-src https://player.bilibili.com https://www.youtube-nocookie.com "
                          "https://www.youtube.com; object-src 'none'; frame-ancestors 'none'")
         for key, value in headers.items():
@@ -305,6 +306,14 @@ class Handler(BaseHTTPRequestHandler):
         raise UrlFetchError("未找到接口。", 404)
 
     def _get(self, path):
+        if path == "/api/search/bilibili":
+            params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            result = url_fetcher.search_bilibili(
+                params.get("q", [""])[0], order=params.get("order", ["totalrank"])[0],
+                duration=int(params.get("duration", ["0"])[0]), page=int(params.get("page", ["1"])[0]),
+                page_size=int(params.get("page_size", ["12"])[0]))
+            LIBRARY.enrich_search_results(result["items"])
+            return self._json(result)
         if path.startswith("/api/jobs/"):
             return self._json(JOBS.get(path.removeprefix("/api/jobs/")))
         if path == "/api/health":

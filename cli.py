@@ -60,6 +60,13 @@ def _parser():
 
     command(commands, "health")
     command(commands, "schema")
+    search = command(commands, "search")
+    search.add_argument("query")
+    search.add_argument("--source", choices=("bilibili",), default="bilibili")
+    search.add_argument("--order", choices=("totalrank", "click", "pubdate"), default="totalrank")
+    search.add_argument("--duration", choices=("all", "under10"), default="all")
+    search.add_argument("--page", type=int, default=1)
+    search.add_argument("--limit", type=int, default=12)
     analyze = command(commands, "analyze")
     analyze.add_argument("target")
     batch = command(commands, "batch-analyze")
@@ -166,6 +173,8 @@ def _schema(root):
         "schema": dict(ok="bool", name="str", version="str", exit_codes="object",
                        commands="object", capabilities="object", global_options="object", types="object"),
         "analyze": analysis,
+        "search": dict(ok="bool", query="str", order="str", duration="int", page="int", page_size="int",
+                       num_results="int", num_pages="int", has_more="bool", items="search_item[]"),
         "import-playlist": {"--dry-run": dict(ok="bool", playlist_title="str", source_url="str",
                                               items="playlist_item[]", total="int"),
                             "ndjson": "one preview, analyze result, skipped item or error per line",
@@ -220,6 +229,8 @@ def _schema(root):
         commands[name] = dict(arguments=arguments, output=outputs[name])
 
     describe(root, "")
+    commands["search"]["arguments"]["--page"].update(min=1, max=50)
+    commands["search"]["arguments"]["--limit"].update(min=1, max=20)
     commands["import-playlist"]["arguments"]["--format"]["default"] = "json with --dry-run, else ndjson"
     commands["import-playlist"]["arguments"]["--limit"].update(min=1, max=50)
     commands["enrich"]["arguments"]["--source-type"]["default"] = "yt-dlp with --url, else upload"
@@ -231,6 +242,10 @@ def _schema(root):
                  manual_bpm="int", created_at="str", updated_at="str")
     facet = dict(name="str", count="int")
     types = dict(track=track, facets=dict(total="int", artists=[facet], tags=[facet]),
+                 search_item=dict(bvid="str", url="str", title="str", author="str", pic="str",
+                                  duration_text="str", duration_seconds="int", play="int", pubdate="int",
+                                  saved_record="saved_record|null"),
+                 saved_record={k: track[k] for k in ("id", "bpm", "musical_key", "camelot", "artist", "title")},
                  bookmark=dict(id="int", track_id="int", label="str", start_time="number",
                                end_time="number", start_bar="int|null", end_bar="int|null",
                                note="str", created_at="str", updated_at="str"),
@@ -521,6 +536,11 @@ def main(argv=None):
         parser.parse_args(argv, namespace=args)
         if args.command == "schema":
             result = _schema(parser)
+        elif args.command == "search":
+            result = url_fetcher.search_bilibili(args.query, order=args.order, duration=int(args.duration == "under10"),
+                                                page=args.page, page_size=args.limit)
+            library.LibraryStore(args.db).enrich_search_results(result["items"])
+            result = dict(ok=True, **result)
         elif args.command == "health":
             with library.LibraryStore(args.db)._connection() as db:
                 total = db.execute("SELECT COUNT(*) FROM tracks").fetchone()[0]

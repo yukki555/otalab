@@ -355,6 +355,22 @@ class LibraryStore:
             row = db.execute("SELECT * FROM tracks WHERE canonical_url = ?", (canonical_url,)).fetchone()
             return _track(row) if row else None
 
+    def enrich_search_results(self, items: list[dict]) -> None:
+        if not items:
+            return
+        urls = [canonicalize_url(item["url"]) for item in items]
+        placeholders = ",".join("?" for _ in urls)
+        with self._connection() as db:
+            rows = db.execute(f"""SELECT canonical_url, id, bpm, musical_key, camelot, artist, title
+                                   FROM tracks WHERE canonical_url IN ({placeholders})""", urls)
+            saved = {}
+            for row in rows:
+                record = dict(row)
+                url = record.pop("canonical_url")
+                saved[url] = record
+        for item, url in zip(items, urls):
+            item["saved_record"] = saved.get(url)
+
     def get_track_markers_data(self, track_id: int) -> dict | None:
         with self._connection() as db:
             row = db.execute("""SELECT title, bpm, duration, beat_offset, beats_json, downbeats_json
