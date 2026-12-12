@@ -2,7 +2,7 @@ from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 from pathlib import Path
 import shutil
@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 
 import bpm_engine
+import cli
 from library import LibraryStore, LocalRuleEnricher, bpm_band_tag, canonicalize_url, detect_platform
 from bpm_engine import AudioAnalysisError, _summarize_neural_beats, analyze_audio_file
 import server
@@ -580,3 +581,201 @@ def test_library_api(api, url, monkeypatch):
     assert api(path, method="DELETE")[1]["deleted"] == 1
     assert api(path, b'{"artist":"x"}', method="PATCH")[0] == 404
     assert api("/api/library/batch", b'{"ids":[1],"action":"delete"}')[1]["affected"] == 0
+
+
+def cli_json(capsys, *args, code=0):
+    status = cli.main([str(arg) for arg in args])
+    output = capsys.readouterr()
+    assert status == code, output
+    result = json.loads(output.out)
+    if code:
+        assert result["ok"] is False and result["exit_code"] == code
+        assert result["error"] and result["error"] in output.err
+    return result
+
+
+def test_cli_schema_health(folder, capsys, monkeypatch):
+    db = folder / "data/library.db"
+    monkeypatch.setattr(cli.library, "DEFAULT_DB", db)
+    schema = cli_json(capsys, "schema")
+    assert schema["ok"] and schema["name"] == "tempopulse" and schema["version"]
+    assert schema["exit_codes"]["4"] == "audio_analysis_error"
+    assert schema["commands"]["analyze"]["arguments"]["--save"]["default"] is True
+    assert "beat_count" in schema["commands"]["analyze"]["output"]
+    assert "library update" in schema["commands"] and "alias reapply" in schema["commands"]
+    assert not db.parent.exists()
+    health = cli_json(capsys, "health")
+    assert health == {"ok": True, "track_count": 0, "db_path": str(db), **schema["capabilities"]}
+    assert all(isinstance(health[key], bool) for key in ("ffmpeg", "beat_this", "yt_dlp"))
+    LibraryStore(db).upsert_from_analysis({"bpm": 120}, title="Song")
+    assert cli_json(capsys, "--pretty", "health", "--db", db)["track_count"] == 1
+
+
+def test_cli_enrich_read_only(folder, capsys):
+    db = folder / "missing/library #1.db"
+    result = cli_json(capsys, "--db", db, "enrich", "--title", "【=LOVE 8周年】夏祭り恋慕う",
+                      "--url", "https://www.bilibili.com/video/BV1Y3QMBBE5x/?spm_id_from=1", "--bpm", 160)
+    assert result == {"ok": True, "canonical_url": "https://www.bilibili.com/video/BV1Y3QMBBE5x/",
+                      "platform": "B站", "artist": "=LOVE", "tags": ["Live", "B站", "160+ 疾走"]}
+    assert not db.parent.exists()
+    LibraryStore(db).upsert_alias("イコラブ", "=LOVE")
+    before = db.read_bytes()
+    result = cli_json(capsys, "enrich", "--title", "曲", "--meta-artist", "イコラブ", "--db", db)
+    assert result["artist"] == "=LOVE" and result["platform"] == "本地"
+    assert db.read_bytes() == before
+
+
+def test_cli_analyze(folder, capsys):
+    wav, db = folder / "曲 1.wav", folder / "library.db"
+    wav.write_bytes(AUDIO)
+    args = ("analyze", wav, "--backend", "dsp", "--db", db)
+    result = cli_json(capsys, *args)
+    assert result["ok"] and result["saved"] and result["record_id"] == 1
+    assert result["engine"] == "dsp" and result["title"] == wav.name
+    assert result["beat_count"] == result["downbeat_count"] == 0
+    assert {"waveform", "beats", "downbeats"}.isdisjoint(result)
+    store = LibraryStore(db)
+    store.upsert_alias("group", "Group A")
+    before = db.read_bytes()
+    result = cli_json(capsys, *args, "--include-waveform", "--no-save", "--max-seconds", 8,
+                      "--title", "group - song")
+    assert result["ok"] and not result["saved"] and result["record_id"] is None
+    assert result["artist"] == "Group A" and result["analyzed_duration"] == 8
+    assert len(result["waveform"]) == 240 and "beats" not in result
+    assert db.read_bytes() == before and len(store.list_tracks()) == 1
+    assert wav.read_bytes() == AUDIO
+
+
+def test_cli_url_cleanup_and_beats(folder, capsys, monkeypatch):
+    db = folder / "library.db"
+    download = folder / "download"
+    url = BV_URL + "?trackid=3"
+
+    def fetch(target):
+        assert target == url
+        download.mkdir()
+        path = download / "track.wav"
+        path.write_bytes(AUDIO)
+        return fetcher.FetchedAudio(path, "Song", target, "yt-dlp", "audio/wav", download, "Artist")
+
+    beats = np.arange(.2, 16, .5)
+    monkeypatch.setattr(fetcher, "fetch_audio_from_url", fetch)
+    monkeypatch.setattr(bpm_engine, "_get_beat_this_tracker", lambda: lambda pcm, sr: (beats, beats[::4]))
+    args = ("analyze", url, "--db", db, "--backend", "beat_this")
+    result = cli_json(capsys, *args, "--no-save")
+    assert result["artist"] == "Artist" and result["canonical_url"] == BV_URL
+    assert result["beat_count"] == len(beats) and result["downbeat_count"] == len(beats[::4])
+    assert "beats" not in result and not db.exists() and not download.exists()
+    saved = cli_json(capsys, *args, "--include-beats", "--title", "New - Song")
+    assert saved["artist"] == "New" and saved["source_url"] == url
+    assert saved["beats"] == np.round(beats, 3).tolist()
+    assert saved["downbeats"] == saved["beats"][::4]
+    assert "waveform" not in saved and not download.exists()
+    assert cli_json(capsys, *args)["record_id"] == saved["record_id"]
+    monkeypatch.setattr(bpm_engine, "_get_beat_this_tracker", lambda: None)
+    assert cli_json(capsys, *args, code=4)["error_type"] == "audio_analysis_error"
+    assert not download.exists()
+
+
+@pytest.mark.parametrize("fmt", ["ndjson", "json"])
+def test_cli_batch(folder, capsys, monkeypatch, fmt):
+    wav, db = folder / "song.wav", folder / "library.db"
+    wav.write_bytes(AUDIO)
+    targets = folder / "targets.txt"
+    targets.write_text(f"  # comment\n\n {wav} \n", encoding="utf-8")
+    monkeypatch.setattr("sys.stdin", StringIO("# ignored\nmissing2.wav\n"))
+    args = ["batch-analyze", "missing.wav", "--file", str(targets), "--stdin",
+            "--backend", "dsp", "--db", str(db), "--no-save", "--pretty"]
+    if fmt == "json":
+        args += ["--format", fmt]
+    assert cli.main(args) == 1
+    output = capsys.readouterr()
+    if fmt == "json":
+        summary = json.loads(output.out)
+        items = summary.pop("results")
+        assert summary == {"ok": False, "total": 3, "succeeded": 1, "failed": 2}
+    else:
+        items = [json.loads(line) for line in output.out.splitlines()]
+    assert [i["target"] for i in items] == ["missing.wav", str(wav), "missing2.wav"]
+    assert items[0]["exit_code"] == 2 and items[2]["error_type"] == "usage_error"
+    assert items[1]["ok"] and "waveform" not in items[1] and "beats" not in items[1]
+    assert not db.exists()
+
+
+def test_cli_library(folder, capsys):
+    db = folder / "library.db"
+    store = LibraryStore(db)
+    for bpm in (110, 120, 140):
+        store.upsert_from_analysis({"bpm": bpm}, title="A - Test Live")
+    args = ("library", "--db", db)
+    result = cli_json(capsys, *args, "list", "--artist", "A", "--tag", "Live", "-q", "TEST",
+                      "--bpm-min", 110, "--bpm-max", 120, "--limit", 1, "--sort", "bpm_asc")
+    assert result["count"] == 1 and result["total"] == 2 and result["facets"]["total"] == 3
+    assert result["items"] == [cli_json(capsys, *args, "get", 1)["item"]]
+    item = cli_json(capsys, *args, "update", 1, "--artist", "新艺人", "--bpm", 165, "--title", "曲名",
+                    "--remove-tag", "Live", "--add-tag", "X", "--add-tag", "Y")["item"]
+    assert item["artist"] == "新艺人" and item["bpm"] == 165 and item["title"] == "曲名"
+    assert item["tags"] == ["本地", "160+ 疾走", "X", "Y"]
+    assert cli_json(capsys, *args, "update", 1, "--tags", "A, B, A")["item"]["tags"] == ["A", "B"]
+    cli_json(capsys, *args, "update", 1, "--tags", "A", "--add-tag", "B", code=2)
+    cli_json(capsys, *args, "update", 99, "--add-tag", "A", code=5)
+    assert cli.main(["--db", str(db), "library", "list", "--format", "table"]) == 0
+    assert "新艺人" in capsys.readouterr().out
+    assert cli_json(capsys, *args, "export") == store.list_tracks()
+    assert cli.main(["--db", str(db), "library", "export", "--format", "csv"]) == 0
+    assert capsys.readouterr().out == store.export_csv()
+    for fmt in ("csv", "json"):
+        path = folder / f"曲库.{fmt}"
+        result = cli_json(capsys, *args, "export", "--format", fmt, "--output", path)
+        assert result == {"ok": True, "format": fmt, "path": str(path), "bytes": path.stat().st_size}
+        if fmt == "csv":
+            assert path.read_bytes() == store.export_csv().encode()
+        else:
+            assert json.loads(path.read_bytes()) == store.list_tracks()
+    assert cli_json(capsys, *args, "delete", 1, 2, 99)["deleted"] == 2
+    assert cli_json(capsys, *args, "get", 1, code=5)["error_type"] == "not_found"
+    cli_json(capsys, *args, "delete", 1, code=5)
+
+
+def test_cli_alias(folder, capsys):
+    db = folder / "library.db"
+    store = LibraryStore(db)
+    store.upsert_from_analysis({"bpm": 150}, title="イコラブ - 曲")
+    args = ("--db", db, "alias")
+    result = cli_json(capsys, *args, "set", "イコラブ", "=LOVE")
+    assert result["aliases"][0]["canonical_artist"] == "=LOVE"
+    assert cli_json(capsys, *args, "list") == result
+    assert cli_json(capsys, *args, "reapply")["updated"] == 1
+    assert store.list_tracks()[0]["artist"] == "=LOVE"
+    assert cli.main(["alias", "list", "--format", "table", "--db", str(db)]) == 0
+    assert "イコラブ\t=LOVE" in capsys.readouterr().out
+    assert cli_json(capsys, *args, "delete", "イコラブ")["aliases"] == []
+
+
+def test_cli_errors(folder, capsys):
+    silent = folder / "silent.wav"
+    silent.write_bytes(clicks(0, 4))
+    args = ("--db", folder / "library.db")
+    for target, code, kind in [("http://127.0.0.1/a.mp3", 3, "url_fetch_error"),
+                               (folder / "missing.wav", 2, "usage_error"),
+                               (silent, 4, "audio_analysis_error")]:
+        assert cli_json(capsys, *args, "analyze", target, "--backend", "dsp", code=code)["error_type"] == kind
+    cli_json(capsys, *args, "batch-analyze", silent, "--file", folder / "absent.txt", code=2)
+    for invalid in [(), ("batch-analyze",), ("enrich",), ("analyze", "x", "--backend", "unknown"),
+                    ("enrich", "--title", "曲", "--bpm", "nan"), ("library", "list", "--limit", -1)]:
+        assert cli_json(capsys, *args, *invalid, code=2)["error_type"] == "usage_error"
+    assert cli_json(capsys, "--db", folder, "health", code=1)["error_type"] == "internal_error"
+
+
+def test_cli_wrapper(folder):
+    wav = folder / "本地 曲.wav"
+    wav.write_bytes(AUDIO)
+    command = [ROOT / "tempopulse", "--db", "library.db"]
+    run = subprocess.run([*command, "batch-analyze", "--stdin", "--backend", "dsp"], cwd=folder,
+                         input=wav.name + "\n", capture_output=True, encoding="utf-8", timeout=20)
+    assert run.returncode == 0 and not run.stderr
+    assert json.loads(run.stdout)["title"] == wav.name and wav.name in run.stdout
+    assert len(run.stdout.splitlines()) == 1 and (folder / "library.db").is_file()
+    run = subprocess.run([*command, "library", "get", "999"], cwd=folder,
+                         capture_output=True, encoding="utf-8", timeout=20)
+    assert run.returncode == 5 and json.loads(run.stdout)["error"] in run.stderr

@@ -22,6 +22,32 @@
 - **预览和试听**。悬停在 B 站 BV、YouTube 或 MP4/WebM 直链上，或点击「预览」，可静音预览。按 Esc、点击外部或关闭按钮停止。预览会连接第三方播放器或媒体站点，播放受网络、浏览器自动播放策略和站点嵌入权限影响。网址曲目可点「试听/重测」重新获取音频。
 - **存储与导出**。曲库仅存元数据，不存音视频文件。分析与试听沿用项目目录中的临时文件，服务最多缓存 2 首，淘汰或正常退出时清理。缓存失效后，本地文件需重新上传。CSV（UTF-8 BOM）和 JSON 导出包含全部曲目。数据库和 JSON 包含原始网址，分享前请检查网址参数中是否有敏感信息。
 
+## Agent CLI
+
+`./tempopulse` 直接调用本地模块，无需启动服务。默认向 stdout 输出单个紧凑的 UTF-8 JSON，`--pretty` 可缩进显示。用 `--db 路径` 切换曲库（默认 `data/library.db`）。两个全局选项可放在子命令前或后。
+
+```bash
+./tempopulse schema --pretty
+./tempopulse health
+./tempopulse analyze "song.wav" --backend dsp --max-seconds 60 --no-save
+./tempopulse analyze "https://example.org/song.mp3" --title "艺人 - 歌名"
+./tempopulse enrich --title "【=LOVE 8周年】夏祭り恋慕う" --url "https://www.bilibili.com/video/BV1Y3QMBBE5x/" --bpm 160
+./tempopulse batch-analyze song.wav --file targets.txt --backend dsp
+printf '%s\n' a.wav b.wav | ./tempopulse batch-analyze --stdin --format json --no-save
+./tempopulse library list -q Live --bpm-min 130 --sort bpm_desc --limit 10 --format table
+./tempopulse library get 1
+./tempopulse library update 1 --bpm 165 --add-tag Live --remove-tag MV
+./tempopulse library export --format csv --output tracks.csv
+./tempopulse alias set イコラブ '=LOVE'
+./tempopulse alias list
+./tempopulse alias reapply
+```
+
+- `schema` 列出参数、默认值、输出结构和可用依赖。分析默认使用 `auto` 并保存。结果含 `beat_count` 和 `downbeat_count`，按需加 `--include-waveform` 或 `--include-beats`。离线分类 `enrich` 和分析的 `--no-save` 仅读取已有别名，不建库、不写库。
+- 批处理依次读取位置参数、文件和标准输入，跳过空行和以 `#` 开头的行。默认逐条刷新 NDJSON，单项失败仍继续。`--format json` 返回汇总和全部结果。全部成功退出 0，任一项失败退出 1。
+- 曲库和别名列表支持 `--format table`。曲库列表的 `total` 为限制条数前的匹配数，`facets` 统计全库。`--tags A,B` 替换全部标签，不能和增删标签选项混用。导出省略 `--output` 时直接输出 JSON 数组或 CSV。
+- 错误 JSON 含 `ok: false`、`error`、`error_type`、`exit_code`，简短提示另写入 stderr，请分开读取两个流。退出码 2 表示参数或输入有误，3 表示网址获取失败，4 表示音频分析失败，5 表示未找到记录，1 表示内部错误或批次有失败项。
+
 ## 本地 API
 
 | 请求 | 功能 |
