@@ -8,7 +8,10 @@ const canvas = $('waveform-canvas');
 const context = canvas.getContext('2d');
 const sessions = new Map();
 let track, baseBpm, activeBpm, offsetMs;
-let neuralBeatFlags = [];
+let neuralBeatFlags = [], neuralBeatLeds = [];
+let practiceRate = 1, countInEnabled = false, countIn = null;
+let loopA = null, loopB = null, loopEnabled = false, snapBars = true;
+let barAnchors = [];
 let busy = false;
 
 async function health() {
@@ -120,7 +123,7 @@ async function analyze(kind, headers, body) {
   $('error').hidden = true;
   $('loading').textContent = kind === 'url' ? '正在解析链接并分析节拍…' : '正在分析音频节拍…';
   loading(true);
-  audio.pause();
+  stopPlayback();
   try {
     const response = await fetch('/api/analyze-' + kind, {method: 'POST', headers, body});
     const result = await response.json();
@@ -193,10 +196,18 @@ function renderHistory(items) {
   }));
 }
 function selectTrack(item, saved = item) {
-  audio.pause();
-  stopClicks();
+  stopPlayback();
+  if (track !== item) setPracticeRate(1);
+  loopA = loopB = null;
+  loopEnabled = false;
   track = item;
   neuralBeatFlags = Array.isArray(track.beats) ? track.beats.map(isDownbeatTime) : [];
+  // Align pickup beats to the first detected downbeat, then reset at every downbeat.
+  let barStart = Math.max(0, neuralBeatFlags.indexOf(true));
+  neuralBeatLeds = neuralBeatFlags.map((strong, i) => {
+    if (strong) barStart = i;
+    return ((i - barStart) % 4 + 4) % 4;
+  });
   $('error').hidden = $('guide').hidden = true;
   $('result-stage').hidden = false;
   showMetadata(saved);
@@ -274,9 +285,11 @@ for (const button of $('multipliers').children) {
   button.onclick = () => chooseTempo(baseBpm, Number(button.dataset.rate));
 }
 function syncGrid() {
+  cancelCountIn();
   $('offset').textContent = (offsetMs > 0 ? '+' : '') + offsetMs + 'ms';
-  draw();
-  startClicks();
+  barAnchors = track.audio_url ? getBarAnchors() : [];
+  updatePracticeBpm();
+  updateLoop();
 }
 $('earlier').onclick = () => { offsetMs -= 20; syncGrid(); };
 $('later').onclick = () => { offsetMs += 20; syncGrid(); };
@@ -307,6 +320,117 @@ function nextBeat(time) {
   return Math.ceil((time - beatTime(0)) * activeBpm / 60);
 }
 const isStrongBeat = n => useNeuralBeats() ? neuralBeatFlags[n] : n % 4 === 0;
+
+// Practice speed affects only the media clock. The saved tempo and beat grid stay in song time.
+function updatePracticeBpm() {
+  $('practice-bpm').hidden = practiceRate === 1;
+  $('practice-bpm').textContent = practiceRate === 1 ? '' :
+    '练习速度 ' + (activeBpm * practiceRate).toFixed(1) + ' BPM';
+}
+function setPracticeRate(rate) {
+  cancelCountIn();
+  practiceRate = rate;
+  audio.preservesPitch = audio.mozPreservesPitch = audio.webkitPreservesPitch = true;
+  audio.defaultPlaybackRate = audio.playbackRate = practiceRate;
+  for (const button of $('practice-rates').children) {
+    button.setAttribute('aria-pressed', Number(button.dataset.rate) === rate);
+  }
+  updatePracticeBpm();
+  startClicks();
+}
+for (const button of $('practice-rates').children) {
+  button.onclick = () => setPracticeRate(Number(button.dataset.rate));
+}
+
+function clampTime(time) {
+  return Math.max(0, Math.min(track.duration, time));
+}
+function getBarAnchors() {
+  if (useNeuralBeats() && track.downbeats?.length >= 2) {
+    return track.downbeats.map(t => clampTime(t + offsetMs / 1000)).sort((a, b) => a - b);
+  }
+  const anchors = [];
+  const origin = track.beat_offset + offsetMs / 1000;
+  const bar = 4 * 60 / activeBpm;
+  for (let k = Math.ceil(-origin / bar); origin + k * bar <= track.duration; k++) {
+    anchors.push(origin + k * bar);
+  }
+  return anchors;
+}
+function snapToBar(seconds) {
+  const time = clampTime(seconds);
+  if (!snapBars || !barAnchors.length) return {time, barIndex: null};
+  let i = lowerBound(barAnchors, time);
+  if (i && (i === barAnchors.length || time - barAnchors[i - 1] <= barAnchors[i] - time)) i--;
+  return {time: barAnchors[i], barIndex: i};
+}
+function hasLoop() {
+  return loopA !== null && loopB !== null && loopB > loopA + .1;
+}
+function updateLoop() {
+  const ready = hasLoop();
+  if (!ready) loopEnabled = false;
+  $('loop-prev').disabled = $('loop-next').disabled = $('loop-toggle').disabled = !ready;
+  $('loop-clear').disabled = loopA === null;
+  $('loop-toggle').setAttribute('aria-pressed', loopEnabled);
+  $('loop-snap').setAttribute('aria-pressed', snapBars);
+  let info = loopA === null ? '未设置循环' : 'A · ' + formatTime(loopA);
+  if (ready) {
+    const a = barAnchors.indexOf(loopA), b = barAnchors.indexOf(loopB);
+    const bars = a >= 0 && b > a ? `第 ${a + 1}–${b} 小节 · ` : '';
+    info = bars + formatTime(loopA) + ' – ' + formatTime(loopB);
+  }
+  $('loop-info').textContent = info;
+  draw();
+  startClicks();
+}
+$('loop-set-a').onclick = () => {
+  loopA = snapToBar(audio.currentTime).time;
+  if (!hasLoop()) loopB = null;
+  loopEnabled = hasLoop();
+  updateLoop();
+};
+$('loop-set-b').onclick = () => {
+  loopB = snapToBar(audio.currentTime).time;
+  if (loopA === null) loopA = barAnchors[lowerBound(barAnchors, loopB) - 4] ?? 0;
+  if (!hasLoop()) {
+    const i = barAnchors.indexOf(loopA);
+    loopB = (i >= 0 ? barAnchors[i + 4] : null) ?? clampTime(loopA + 16 * 60 / activeBpm);
+  }
+  if (!hasLoop()) loopB = null;
+  loopEnabled = hasLoop();
+  updateLoop();
+};
+function shiftLoop(direction) {
+  const a = barAnchors.indexOf(loopA), b = barAnchors.indexOf(loopB);
+  if (snapBars && a >= 0 && b > a) {
+    const span = b - a;
+    const start = Math.max(0, Math.min(barAnchors.length - 1 - span, a + direction * span));
+    loopA = barAnchors[start];
+    loopB = barAnchors[start + span];
+  } else {
+    const span = loopB - loopA;
+    loopA = Math.max(0, Math.min(track.duration - span, loopA + direction * span));
+    loopB = clampTime(loopA + span);
+  }
+  if (!audio.paused || countIn) seek(loopA);
+  updateLoop();
+}
+$('loop-prev').onclick = () => shiftLoop(-1);
+$('loop-next').onclick = () => shiftLoop(1);
+$('loop-toggle').onclick = () => { loopEnabled = !loopEnabled; updateLoop(); };
+$('loop-snap').onclick = () => { snapBars = !snapBars; updateLoop(); };
+$('loop-clear').onclick = () => { loopA = loopB = null; updateLoop(); };
+document.addEventListener('keydown', event => {
+  if ($('detector-view').hidden || $('result-stage').hidden || $('playback').hidden ||
+      event.ctrlKey || event.metaKey || event.altKey || event.repeat ||
+      event.target.closest?.('input,textarea,select,[contenteditable]')) return;
+  const id = {KeyA: 'loop-set-a', KeyB: 'loop-set-b', KeyL: 'loop-toggle',
+    BracketLeft: 'loop-prev', BracketRight: 'loop-next'}[event.code];
+  if (!id || $(id).disabled) return;
+  event.preventDefault();
+  $(id).click();
+});
 
 const colors = getComputedStyle(document.documentElement);
 const played = colors.getPropertyValue('--ink');
@@ -342,26 +466,67 @@ function draw() {
   }
   context.globalAlpha = 1;
   context.fillRect(Math.min(width - 2, Math.round(x)), 0, 2, height);
+  if (loopA !== null) {
+    if (loopB !== null) {
+      context.fillStyle = 'rgba(217, 75, 31, 0.13)';
+      context.fillRect(loopA * pxPerSecond, 0, (loopB - loopA) * pxPerSecond, height);
+    }
+    let previousFlag = -18;
+    for (const [label, time] of [['A', loopA], ['B', loopB]]) {
+      if (time === null) continue;
+      const line = Math.max(0, Math.min(width - 2, Math.round(time * pxPerSecond) - 1));
+      const flag = Math.max(0, Math.min(width - 18, label === 'A' ? line - 16 : line));
+      const top = flag < previousFlag + 18 ? 18 : 0;
+      previousFlag = flag;
+      context.fillStyle = accent;
+      context.fillRect(line, 0, 2, height);
+      context.fillRect(flag, top, 18, 18);
+      context.fillStyle = 'white';
+      context.font = 'bold 12px sans-serif';
+      context.fillText(label, flag + 5, top + 13);
+    }
+  }
   $('position').textContent = formatTime(time) + ' / ' + formatTime(track.duration);
   canvas.setAttribute('aria-valuenow', time.toFixed(2));
   canvas.setAttribute('aria-valuetext', $('position').textContent);
 }
 new ResizeObserver(draw).observe(canvas);
 function seek(time) {
-  audio.currentTime = Math.min(track.duration, Math.max(0, time));
+  cancelCountIn();
+  audio.currentTime = clampTime(time);
   draw();
+}
+let dragMarker = null;
+function markerAt(event) {
+  const rect = canvas.getBoundingClientRect();
+  const distance = t => t === null ? Infinity : Math.abs(event.clientX - rect.left - t * rect.width / track.duration);
+  const a = distance(loopA), b = distance(loopB);
+  return Math.min(a, b) > 10 ? null : a <= b ? 'A' : 'B';
 }
 function seekPointer(event) {
   const rect = canvas.getBoundingClientRect();
-  seek((event.clientX - rect.left) / rect.width * track.duration);
+  const seconds = (event.clientX - rect.left) / rect.width * track.duration;
+  if (!dragMarker) return seek(seconds);
+  const {time} = snapToBar(seconds);
+  if (dragMarker === 'A' && time !== loopA && (loopB === null || time < loopB - .1)) loopA = time;
+  else if (dragMarker === 'B' && time !== loopB && time > loopA + .1) loopB = time;
+  else return;
+  updateLoop();
 }
 canvas.onpointerdown = event => {
+  if (!event.isPrimary) return;
   canvas.setPointerCapture(event.pointerId);
-  seekPointer(event);
+  dragMarker = markerAt(event);
+  if (!dragMarker) seekPointer(event);
 };
 canvas.onpointermove = event => {
   if (canvas.hasPointerCapture(event.pointerId)) seekPointer(event);
+  else canvas.style.cursor = markerAt(event) ? 'ew-resize' : '';
 };
+canvas.onpointerup = event => {
+  if (dragMarker && canvas.hasPointerCapture(event.pointerId)) seekPointer(event);
+};
+canvas.onlostpointercapture = () => { dragMarker = null; };
 canvas.onkeydown = event => {
   const target = {ArrowLeft: audio.currentTime - 5, ArrowRight: audio.currentTime + 5,
     Home: 0, End: track.duration}[event.key];
@@ -374,6 +539,18 @@ canvas.onkeydown = event => {
 let ctx, enabled = false, running = false, timer, animation, beatIndex;
 const queued = new Set();
 const metro = $('metro');
+function clickAt(when, strong, queue) {
+  const osc = ctx.createOscillator(), gain = ctx.createGain();
+  osc.frequency.value = strong ? 1200 : 800;
+  gain.gain.setValueAtTime(.28, when);
+  gain.gain.exponentialRampToValueAtTime(.0001, when + .025);
+  osc.connect(gain).connect(ctx.destination);
+  queue.add(osc);
+  osc.onended = () => queue.delete(osc);
+  osc.start(when);
+  osc.stop(when + .025);
+  return osc;
+}
 function stopClicks() {
   clearInterval(timer);
   for (const osc of queued) {
@@ -383,35 +560,33 @@ function stopClicks() {
   queued.clear();
   metro.classList.remove('beat');
 }
+function wrapLoop() {
+  if (!loopEnabled || audio.paused || audio.seeking || audio.currentTime < loopB - .02) return false;
+  audio.currentTime = loopA;
+  stopClicks(); // The seeked event restarts the scheduler at A.
+  return true;
+}
 function schedule() {
+  if (wrapLoop() || !enabled || audio.paused || audio.seeking) return;
   const now = audio.currentTime;
+  const end = loopEnabled ? loopB : track.duration;
   beatIndex = Math.max(beatIndex, nextBeat(now - .01));
-  while (beatTime(beatIndex) <= now + .1 && beatTime(beatIndex) < track.duration) {
-    const delay = Math.max(0, beatTime(beatIndex) - now);
-    const when = ctx.currentTime + delay;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.frequency.value = isStrongBeat(beatIndex) ? 1200 : 800;
-    gain.gain.setValueAtTime(.28, when);
-    gain.gain.exponentialRampToValueAtTime(.0001, when + .025);
-    osc.connect(gain).connect(ctx.destination);
-    queued.add(osc);
-    osc.onended = () => queued.delete(osc);
+  while (beatTime(beatIndex) <= now + .12 * practiceRate && beatTime(beatIndex) < end) {
+    const realDelay = Math.max(0, (beatTime(beatIndex) - now) / practiceRate);
+    const osc = clickAt(ctx.currentTime + realDelay, isStrongBeat(beatIndex), queued);
     osc.flash = setTimeout(() => {
       metro.classList.add('beat');
       setTimeout(() => metro.classList.remove('beat'), 90);
-    }, delay * 1000);
-    osc.start(when);
-    osc.stop(when + .025);
+    }, realDelay * 1000);
     beatIndex++;
   }
 }
 function startClicks() {
   stopClicks();
-  if (!enabled || !running || audio.paused || audio.seeking) return;
+  if ((!enabled && !loopEnabled) || !running || audio.paused || audio.seeking) return;
   beatIndex = nextBeat(audio.currentTime - .01);
-  schedule();
   timer = setInterval(schedule, 25);
+  schedule();
 }
 metro.onclick = async () => {
   try {
@@ -426,21 +601,104 @@ metro.onclick = async () => {
     showError('无法开启节拍器，请检查浏览器的音频权限。');
   }
 };
-$('play-btn').onclick = async () => {
-  if (!audio.paused) return audio.pause();
+
+let litBeat = -1;
+function lightBeat(index) {
+  if (litBeat === index) return;
+  const leds = $('beat-leds').children;
+  if (litBeat >= 0) leds[litBeat].classList.remove('active');
+  if (index >= 0) leds[index].classList.add('active');
+  litBeat = index;
+}
+function playbackBeat() {
+  const n = nextBeat(audio.currentTime + 1e-6) - 1;
+  if (!useNeuralBeats()) return (n % 4 + 4) % 4;
+  if (n < 0 || (n === track.beats.length - 1 && audio.currentTime - beatTime(n) >= 60 / activeBpm)) return -1;
+  return neuralBeatLeds[n];
+}
+function updatePlayButton() {
+  const playing = countIn || !audio.paused;
+  $('play-btn').querySelector('use').setAttribute('href', playing ? '#pause' : '#play');
+  $('play-btn').querySelector('span').textContent = playing ? '暂停' : '播放';
+}
+function cancelCountIn() {
+  if (!countIn) return;
+  clearTimeout(countIn.timer);
+  for (const osc of countIn.clicks) osc.stop();
+  countIn = null;
+  $('count-in-status').textContent = '';
+  lightBeat(-1);
+  updatePlayButton();
+}
+function stopPlayback() {
+  cancelCountIn();
+  audio.pause();
+  cancelAnimationFrame(animation);
+  running = false;
+  stopClicks();
+  lightBeat(-1);
+  updatePlayButton();
+}
+$('count-in-toggle').onclick = () => {
+  countInEnabled = !countInEnabled;
+  $('count-in-toggle').setAttribute('aria-pressed', countInEnabled);
+  if (!countInEnabled) cancelCountIn();
+};
+async function playAudio() {
   try {
-    if (enabled) await ctx.resume();
     await audio.play();
   } catch (error) {
     if (error.name !== 'AbortError') showError('无法播放音频，请检查浏览器格式支持或重新检测。');
   }
+}
+async function startCountIn() {
+  const pending = countIn = {clicks: new Set()};
+  updatePlayButton();
+  ctx ||= new AudioContext();
+  await ctx.resume();
+  if (countIn !== pending) return;
+  const beatSec = 60 / (activeBpm * practiceRate);
+  const start = ctx.currentTime;
+  for (let i = 0; i < 4; i++) clickAt(start + i * beatSec, i === 0, pending.clicks);
+  // Read the audio clock on each tick so late UI callbacks don't shift the entry beat.
+  function tick() {
+    if (countIn !== pending) return;
+    const elapsed = ctx.currentTime - start;
+    const i = Math.floor(elapsed / beatSec);
+    if (i >= 4) {
+      cancelCountIn();
+      return playAudio();
+    }
+    lightBeat(i);
+    $('count-in-status').textContent = '预备拍 ' + (i + 1);
+    pending.timer = setTimeout(tick, Math.max(1, ((i + 1) * beatSec - elapsed) * 1000));
+  }
+  tick();
+}
+$('play-btn').onclick = async () => {
+  if (countIn || !audio.paused) return stopPlayback();
+  try {
+    if (countInEnabled) {
+      audio.currentTime = loopEnabled ? loopA : audio.currentTime;
+      return await startCountIn();
+    }
+    if (loopEnabled && (audio.currentTime < loopA - .05 || audio.currentTime >= loopB - .05)) {
+      audio.currentTime = loopA;
+    }
+    if (enabled) await ctx.resume();
+    await playAudio();
+  } catch {
+    cancelCountIn();
+    showError('无法开始播放，请检查浏览器的音频权限。');
+  }
 };
 function updatePlayback() {
   running = !audio.paused && !audio.seeking && audio.readyState >= 3;
-  $('play-btn').querySelector('use').setAttribute('href', audio.paused ? '#play' : '#pause');
-  $('play-btn').querySelector('span').textContent = audio.paused ? '播放' : '暂停';
+  updatePlayButton();
   cancelAnimationFrame(animation);
   function frame() {
+    if (running) wrapLoop();
+    if (!countIn) lightBeat(running ? playbackBeat() : -1);
     draw();
     if (running) animation = requestAnimationFrame(frame);
   }
@@ -450,6 +708,13 @@ function updatePlayback() {
 for (const name of ['playing', 'pause', 'ended', 'seeking', 'seeked', 'waiting']) {
   audio.addEventListener(name, updatePlayback);
 }
+// Short loops ending at the media boundary may finish between two scheduler ticks.
+audio.onended = () => {
+  if (loopEnabled && audio.ended) {
+    audio.currentTime = loopA;
+    playAudio();
+  }
+};
 audio.onloadedmetadata = draw;
 
 // Both views share the saved records. Session-only playback data stays separate.
@@ -483,7 +748,7 @@ function switchView(tab) {
   }
   const inLibrary = tab === $('library-tab');
   document.querySelector('main').classList.toggle('expanded', inLibrary);
-  if (inLibrary) audio.pause();
+  if (inLibrary) stopPlayback();
 }
 views.forEach((tab, i) => {
   tab.onclick = () => switchView(tab);
@@ -638,8 +903,7 @@ async function refreshLibrary() {
     showMetadata(saved);
     if (activeBpm !== saved.bpm) restoreTempo(saved.bpm);
   } else {
-    audio.pause();
-    stopClicks();
+    stopPlayback();
     sessions.delete(track.record_id);
     track = null;
     $('result-stage').hidden = true;
@@ -1075,4 +1339,5 @@ document.addEventListener('click', event => {
 window.addEventListener('resize', positionPreview);
 window.addEventListener('scroll', positionPreview, true);
 window.addEventListener('pagehide', closePreview);
+window.addEventListener('pagehide', cancelCountIn);
 refreshLibrary().catch(libraryError);

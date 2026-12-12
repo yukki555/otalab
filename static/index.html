@@ -152,6 +152,38 @@
           <button id="align" aria-label="重置节拍偏移" title="重置节拍偏移"><svg><use href="#reset"/></svg></button>
         </div>
       </div>
+      <section id="practice-strip" aria-labelledby="practice-title">
+        <div class="practice-row">
+          <h2 id="practice-title">练习台</h2>
+          <div id="beat-leds" aria-label="节拍指示" role="group">
+            <span>1</span><span>2</span><span>3</span><span>4</span>
+          </div>
+          <span id="count-in-status" role="status"></span>
+          <button id="count-in-toggle" aria-pressed="false">4拍预备</button>
+          <div id="practice-rates" role="group" aria-label="练习播放速度">
+            <button data-rate="0.5" aria-pressed="false">0.5×</button>
+            <button data-rate="0.75" aria-pressed="false">0.75×</button>
+            <button data-rate="0.9" aria-pressed="false">0.9×</button>
+            <button data-rate="1" aria-pressed="true">1.0×</button>
+            <button data-rate="1.1" aria-pressed="false">1.1×</button>
+            <button data-rate="1.25" aria-pressed="false">1.25×</button>
+          </div>
+          <span id="practice-bpm" hidden></span>
+        </div>
+        <div class="practice-row">
+          <button id="loop-set-a" aria-keyshortcuts="A">设 A 点</button>
+          <button id="loop-set-b" aria-keyshortcuts="B">设 B 点</button>
+          <button id="loop-prev" aria-keyshortcuts="[" disabled>← 上一段</button>
+          <button id="loop-next" aria-keyshortcuts="]" disabled>→ 下一段</button>
+          <button id="loop-toggle" aria-keyshortcuts="L" aria-pressed="false" disabled>循环</button>
+          <button id="loop-snap" aria-pressed="true">小节吸附</button>
+          <button id="loop-clear" disabled>清除</button>
+          <div class="loop-summary">
+            <output id="loop-info">未设置循环</output>
+            <small>快捷键 A/B/L/[ ]</small>
+          </div>
+        </div>
+      </section>
       </div>
     </section>
     <section id="history" aria-label="最近检测" hidden>
