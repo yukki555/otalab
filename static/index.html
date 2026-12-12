@@ -139,94 +139,116 @@
       </div>
       <div id="saved-info" hidden></div>
       <div id="playback">
-      <button id="immersive-exit" hidden>退出沉浸 (F / Esc)</button>
-      <section id="video-stage" aria-label="视频跟练" hidden>
-        <div class="video-toolbar wrap">
-          <strong>视频跟练</strong>
-          <div id="video-quality" class="segments" role="group" aria-label="视频画质">
-            <button data-quality="480" aria-pressed="true">480P</button>
-            <button data-quality="720" aria-pressed="false">720P</button>
-          </div>
-          <button id="video-mirror" aria-pressed="false" aria-keyshortcuts="M">镜像</button>
-          <div id="video-zoom" class="segments" role="group" aria-label="画面缩放">
-            <button data-zoom="1" aria-pressed="true">1×</button>
-            <button data-zoom="1.5" aria-pressed="false">1.5×</button>
-            <button data-zoom="2" aria-pressed="false">2×</button>
-            <button data-zoom="3" aria-pressed="false">3×</button>
-          </div>
-          <button id="video-reset-view">复原</button>
-          <button id="immersive-toggle" aria-pressed="false" aria-keyshortcuts="F">沉浸模式</button>
-          <button id="video-close">关闭视频</button>
-        </div>
-        <div id="video-viewport">
-          <video id="practice-video" playsinline preload="auto"></video>
-          <div id="video-status" role="status" hidden></div>
-        </div>
-      </section>
-      <canvas id="waveform-canvas" role="slider" aria-label="播放进度" aria-valuemin="0" tabindex="0"></canvas>
-      <audio id="audio" preload="metadata"></audio>
-      <div class="controls">
-        <button id="play-btn"><svg><use href="#play"/></svg><span>播放</span></button>
-        <span id="position"></span>
-        <button id="metro" aria-pressed="false"><i></i>节拍器核对</button>
-        <div class="nudge" role="group" aria-label="节拍偏移">
-          <button id="earlier" aria-label="节拍提前 20 毫秒">−20ms</button>
-          <output id="offset">0ms</output>
-          <button id="later" aria-label="节拍延后 20 毫秒">+20ms</button>
-          <button id="align" aria-label="重置节拍偏移" title="重置节拍偏移"><svg><use href="#reset"/></svg></button>
-        </div>
-      </div>
-      <section id="practice-strip" aria-labelledby="practice-title">
-        <div class="practice-row">
-          <h2 id="practice-title">练习台</h2>
-          <div id="beat-leds" aria-label="节拍指示" role="group">
-            <span>1</span><span>2</span><span>3</span><span>4</span>
-          </div>
-          <span id="count-in-status" role="status"></span>
-          <button id="count-in-toggle" aria-pressed="false">4拍预备</button>
-          <div id="practice-rates" role="group" aria-label="练习播放速度">
-            <button data-rate="0.5" aria-pressed="false">0.5×</button>
-            <button data-rate="0.75" aria-pressed="false">0.75×</button>
-            <button data-rate="0.9" aria-pressed="false">0.9×</button>
-            <button data-rate="1" aria-pressed="true">1.0×</button>
-            <button data-rate="1.1" aria-pressed="false">1.1×</button>
-            <button data-rate="1.25" aria-pressed="false">1.25×</button>
-          </div>
-          <span id="practice-bpm" hidden></span>
-        </div>
-        <div class="practice-row fine-controls">
-          <div id="step-controls" role="group" aria-label="逐拍与逐帧定位">
-            <button id="step-prev-beat" aria-keyshortcuts="ArrowLeft">« -1拍</button>
-            <button id="step-prev-frame" aria-keyshortcuts="Shift+ArrowLeft">‹ -1帧</button>
-            <button id="step-next-frame" aria-keyshortcuts="Shift+ArrowRight">+1帧 ›</button>
-            <button id="step-next-beat" aria-keyshortcuts="ArrowRight">+1拍 »</button>
-          </div>
-          <button id="open-video-btn" aria-controls="video-stage">开启视频跟练</button>
-        </div>
-        <div class="practice-row">
-          <button id="loop-set-a" aria-keyshortcuts="A">设 A 点</button>
-          <button id="loop-set-b" aria-keyshortcuts="B">设 B 点</button>
-          <button id="loop-prev" aria-keyshortcuts="[" disabled>← 上一段</button>
-          <button id="loop-next" aria-keyshortcuts="]" disabled>→ 下一段</button>
-          <button id="loop-toggle" aria-keyshortcuts="L" aria-pressed="false" disabled>循环</button>
-          <button id="loop-snap" aria-pressed="true">小节吸附</button>
-          <button id="loop-clear" disabled>清除</button>
-          <div class="loop-summary">
-            <output id="loop-info">未设置循环</output>
-            <small>快捷键 A/B/L/[ ]</small>
+        <div class="playback-main">
+          <button id="immersive-exit" hidden>退出沉浸 (F / Esc)</button>
+          <section id="video-stage" aria-label="视频跟练" hidden>
+            <div class="video-toolbar wrap">
+              <strong>视频跟练</strong>
+              <div id="video-quality" class="segments" role="group" aria-label="视频画质">
+                <button data-quality="480" aria-pressed="true">480P</button>
+                <button data-quality="720" aria-pressed="false">720P</button>
+              </div>
+              <button id="video-mirror" aria-pressed="false" aria-keyshortcuts="M">镜像</button>
+              <div id="video-zoom" class="segments" role="group" aria-label="画面缩放">
+                <button data-zoom="1" aria-pressed="true">1×</button>
+                <button data-zoom="1.5" aria-pressed="false">1.5×</button>
+                <button data-zoom="2" aria-pressed="false">2×</button>
+                <button data-zoom="3" aria-pressed="false">3×</button>
+              </div>
+              <button id="video-box-zoom" aria-pressed="false" title="也可按住 Shift 拖动框选">框选放大</button>
+              <span id="video-zoom-readout">1.0×</span>
+              <button id="video-reset-view">复原</button>
+              <button id="immersive-toggle" aria-pressed="false" aria-keyshortcuts="F">沉浸模式</button>
+              <button id="video-close">关闭视频</button>
+            </div>
+            <div id="video-viewport">
+              <video id="practice-video" playsinline preload="auto"></video>
+              <div id="video-selection" hidden></div>
+              <div id="video-status" role="status" hidden></div>
+            </div>
+          </section>
+          <canvas id="waveform-canvas" role="slider" aria-label="播放进度" aria-valuemin="0" tabindex="0"></canvas>
+          <audio id="audio" preload="metadata"></audio>
+          <div class="controls">
+            <button id="play-btn"><svg><use href="#play"/></svg><span>播放</span></button>
+            <span id="position"></span>
+            <button id="metro" aria-pressed="false"><i></i>节拍器核对</button>
+            <div id="mixer-controls" role="group" aria-label="音量">
+              <button id="media-mute" aria-pressed="false" title="原声静音">原声</button>
+              <input type="range" id="media-volume" aria-label="原声音量" min="0" max="100" value="100">
+              <label for="metro-volume">节拍</label>
+              <input type="range" id="metro-volume" aria-label="节拍器和预备拍音量" min="0" max="100" value="75">
+            </div>
+            <div id="beat-grid-mode" class="segments" role="group" aria-label="节拍模式">
+              <button data-mode="constant" aria-pressed="true">恒定网格</button>
+              <button data-mode="tracked" aria-pressed="false" disabled>智能跟踪</button>
+            </div>
+            <div class="nudge" role="group" aria-label="节拍偏移">
+              <button id="earlier" aria-label="节拍提前 10 毫秒">−10ms</button>
+              <output id="offset">0ms</output>
+              <button id="later" aria-label="节拍延后 10 毫秒">+10ms</button>
+              <button id="align-now" title="将当前播放位置设为第 1 拍重拍">对齐当前拍</button>
+              <button id="align" aria-label="重置节拍偏移" title="重置节拍偏移"><svg><use href="#reset"/></svg></button>
+            </div>
           </div>
         </div>
-        <section id="bookmarks-strip" aria-labelledby="bookmark-title">
-          <form id="bookmark-form" class="wrap">
-            <h2 id="bookmark-title">段落书签</h2>
-            <input id="bm-label" aria-label="段落名" placeholder="段落名（如：副歌 / 舞段）" required>
-            <input id="bm-note" aria-label="动作提示" placeholder="动作提示（可选）">
-            <button id="bm-save">保存当前区间</button>
-          </form>
-          <div id="bookmark-list" class="wrap"></div>
-          <p id="bookmark-status" role="status"></p>
-        </section>
-      </section>
+        <div class="playback-side">
+          <section id="practice-strip" aria-labelledby="practice-title">
+            <div class="practice-row">
+              <h2 id="practice-title">练习台</h2>
+              <div id="beat-leds" aria-label="节拍指示" role="group">
+                <span>1</span><span>2</span><span>3</span><span>4</span>
+              </div>
+              <span id="count-in-status" role="status"></span>
+              <button id="count-in-toggle" aria-pressed="false">4拍预备</button>
+              <div id="practice-rates" role="group" aria-label="练习播放速度">
+                <button data-rate="0.5" aria-pressed="false">0.5×</button>
+                <button data-rate="0.75" aria-pressed="false">0.75×</button>
+                <button data-rate="0.9" aria-pressed="false">0.9×</button>
+                <button data-rate="1" aria-pressed="true">1.0×</button>
+                <button data-rate="1.1" aria-pressed="false">1.1×</button>
+                <button data-rate="1.25" aria-pressed="false">1.25×</button>
+              </div>
+              <span id="practice-bpm" hidden></span>
+            </div>
+            <div class="practice-row fine-controls">
+              <div id="step-controls" role="group" aria-label="逐拍与逐帧定位">
+                <button id="step-prev-beat" aria-keyshortcuts="ArrowLeft">« -1拍</button>
+                <button id="step-prev-frame" aria-keyshortcuts="Shift+ArrowLeft">‹ -1帧</button>
+                <button id="step-next-frame" aria-keyshortcuts="Shift+ArrowRight">+1帧 ›</button>
+                <button id="step-next-beat" aria-keyshortcuts="ArrowRight">+1拍 »</button>
+              </div>
+              <button id="open-video-btn" aria-controls="video-stage">开启视频跟练</button>
+            </div>
+            <div class="practice-row">
+              <button id="loop-set-a" aria-keyshortcuts="A">设 A 点</button>
+              <button id="loop-set-b" aria-keyshortcuts="B">设 B 点</button>
+              <button id="loop-prev" aria-keyshortcuts="[" disabled>← 上一段</button>
+              <button id="loop-next" aria-keyshortcuts="]" disabled>→ 下一段</button>
+              <button id="loop-toggle" aria-keyshortcuts="L" aria-pressed="false" disabled>循环</button>
+              <button id="loop-snap" aria-pressed="true">小节吸附</button>
+              <button id="loop-clear" disabled>清除</button>
+              <div class="loop-summary">
+                <output id="loop-info">未设置循环</output>
+                <small>快捷键 A/B/L/[ ]</small>
+              </div>
+            </div>
+            <section id="bookmarks-strip" aria-labelledby="bookmark-title">
+              <form id="bookmark-form" class="wrap">
+                <h2 id="bookmark-title">段落书签</h2>
+                <input id="bm-label" aria-label="段落名" placeholder="段落名（如：副歌 / 舞段）" required>
+                <input id="bm-note" aria-label="动作提示" placeholder="动作提示（可选）">
+                <button id="bm-save">保存当前区间</button>
+              </form>
+              <div id="bookmark-templates" class="wrap" role="group" aria-label="常用段落名">
+                <button>前奏</button><button>主歌</button><button>导歌</button><button>副歌</button>
+                <button>间奏</button><button>Dance Break</button><button>桥段</button><button>尾奏</button><button>难点</button>
+              </div>
+              <div id="bookmark-list" class="wrap"></div>
+              <p id="bookmark-status" role="status"></p>
+            </section>
+          </section>
+        </div>
       </div>
     </section>
     <section id="history" aria-label="最近检测" hidden>
@@ -271,7 +293,7 @@
           <form id="batch-tags"><input placeholder="批量加 Tag" aria-label="批量加 Tag" required><button>应用</button></form>
           <button class="danger" id="batch-delete">批量删除</button><button id="deselect">清空选择</button>
         </div>
-        <div id="tracks"></div>
+        <div id="tracks"><div id="songs"></div></div>
       </section>
     </div>
   </main>

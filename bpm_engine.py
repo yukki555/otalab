@@ -302,17 +302,62 @@ def _trimmed_mean(arr, trim=0.1):
     return float(np.mean(values[count:-count] if count else values))
 
 
+def _beat_timestamps(values, duration):
+    times = np.asarray(values, dtype=float).ravel()
+    return np.sort(np.clip(times[np.isfinite(times)], 0.0, duration))
+
+
+def _regularize_neural_beats(beats, downbeats, period, analyzed_duration):
+    beats = _beat_timestamps(beats, analyzed_duration)
+    downbeats = _beat_timestamps(downbeats, analyzed_duration)
+    kept = []
+    for i, t in enumerate(beats):
+        if not kept or t - kept[-1] >= .68 * period:
+            kept.append(t)
+            continue
+        # At the very first pair, project backwards from the following beat.
+        if len(kept) > 1:
+            predicted = kept[-2] + period
+        elif i + 1 < len(beats):
+            predicted = beats[i + 1] - period
+        else:
+            continue
+        if abs(t - predicted) < abs(kept[-1] - predicted):
+            kept[-1] = t
+
+    filled = kept[:1]
+    for left, right in zip(kept, kept[1:]):
+        gap = right - left
+        if 1.5 * period <= gap <= 4.5 * period:
+            steps = round(gap / period)
+            filled.extend(left + gap * j / steps for j in range(1, steps))
+        filled.append(right)
+
+    grid = np.asarray(filled, dtype=float)
+    if not grid.size:
+        return grid, grid.copy()
+    gaps = np.diff(grid)
+    steady = (.82 * period <= gaps) & (gaps <= 1.18 * period)
+    indices = np.flatnonzero(steady[:-1] & steady[1:]) + 1
+    # Apply all phase corrections together so they don't propagate along the grid.
+    grid[indices] = (.25 * (grid[indices - 1] + period) + .5 * grid[indices]
+                     + .25 * (grid[indices + 1] - period))
+    right = np.searchsorted(grid, downbeats)
+    before = grid[np.maximum(right - 1, 0)]
+    after = grid[np.minimum(right, grid.size - 1)]
+    nearest = np.where(downbeats - before <= after - downbeats, before, after)
+    return grid, np.unique(nearest[np.abs(nearest - downbeats) <= .15 * period])
+
+
 def _summarize_neural_beats(
     beats: np.ndarray,
     downbeats: np.ndarray,
     analyzed_duration: float,
+    *,
+    regularize: bool = False,
 ) -> tuple[float, list[dict], float, float, list[float], list[float]] | None:
-    def timestamps(values):
-        times = np.asarray(values, dtype=float).ravel()
-        return np.sort(np.clip(times[np.isfinite(times)], 0.0, analyzed_duration))
-
-    beats = timestamps(beats)
-    downbeats = timestamps(downbeats)
+    beats = _beat_timestamps(beats, analyzed_duration)
+    downbeats = _beat_timestamps(downbeats, analyzed_duration)
     ibis = np.diff(beats)
     valid = ibis[(ibis >= .2) & (ibis <= 2.0)]
     if len(valid) < 4:
@@ -366,6 +411,9 @@ def _summarize_neural_beats(
     if bpm * 2 <= 220:
         add_candidate(round(bpm * 2, 1), .55)
 
+    # Keep raw timestamps available for callers inspecting the detector output.
+    if regularize:
+        beats, downbeats = _regularize_neural_beats(beats, downbeats, period, analyzed_duration)
     return bpm, candidates, confidence, offset, np.round(beats, 3).tolist(), np.round(downbeats, 3).tolist()
 
 
@@ -400,7 +448,7 @@ def analyze_audio_file(
                 with _INFER_LOCK:
                     prediction = tracker(pcm, SR)
                 if prediction is not None:
-                    summary = _summarize_neural_beats(*prediction, analyzed_duration)
+                    summary = _summarize_neural_beats(*prediction, analyzed_duration, regularize=True)
             except Exception as exc:
                 if backend == "beat_this":
                     raise AudioAnalysisError("Beat This! 节拍分析失败。") from exc

@@ -173,13 +173,19 @@ h1 { font-size: 20px; font-weight: 700; letter-spacing: -.02em; white-space: now
 #peaks [aria-pressed="true"], #play-btn { background: var(--ink); border-color: var(--ink); color: white; }
 #peaks [aria-pressed="true"]:hover, #play-btn:hover { background: var(--ink-secondary); }
 canvas { display: block; width: 100%; height: 124px; border-radius: var(--radius-sm); background: #F9F8F5; cursor: crosshair; touch-action: none; }
-.controls { margin-top: 16px; gap: 12px; }
+.controls { margin-top: 16px; gap: 8px; }
 #position { white-space: nowrap; }
 #metro { margin-left: auto; }
 #metro i { color: var(--border-strong); width: 8px; height: 8px; }
 #metro[aria-pressed="true"] i { color: var(--accent); }
 #metro.beat i { box-shadow: 0 0 0 5px var(--accent-soft); transform: scale(1.2); }
-.nudge { gap: 4px; font-size: 12px; }
+#mixer-controls { display: flex; align-items: center; gap: 8px; margin-inline: 2px; color: var(--ink-secondary); font-size: 12px; }
+#mixer-controls input { width: 72px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+#media-mute { font-size: 12px; padding: 6px 8px; }
+#media-mute[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-hover); border-color: var(--accent); }
+#beat-grid-mode button { font-family: var(--font-sans); }
+#beat-grid-mode button:disabled { cursor: not-allowed; }
+.nudge { gap: 4px; font-size: 12px; flex-wrap: wrap; }
 .nudge button { font: inherit; padding: 9px 7px; }
 #align svg { width: 14px; height: 14px; }
 #offset { min-width: 50px; text-align: center; }
@@ -266,8 +272,10 @@ canvas { display: block; width: 100%; height: 124px; border-radius: var(--radius
   .controls { gap: 8px; margin-top: 12px; }
   #position { font-size: 12px; }
   #play-btn, #metro { font-size: 13px; padding: 9px 10px; gap: 6px; }
-  .nudge { justify-content: center; gap: 8px; }
-  .nudge button { padding: 9px 12px; }
+  #mixer-controls, #beat-grid-mode { width: 100%; }
+  #mixer-controls input, #beat-grid-mode button { flex: 1; }
+  .nudge { justify-content: space-between; }
+  .nudge button { padding: 9px 6px; }
   #practice-rates { width: 100%; }
   #practice-rates button { padding-inline: 6px; }
   .practice-row > button { flex: 1 0 auto; }
@@ -467,6 +475,7 @@ select { height: 36px; cursor: pointer; }
   color: var(--accent-hover); border-color: var(--accent); background: var(--accent-soft);
 }
 #video-quality { margin-right: auto; }
+#video-zoom-readout { font: 12px var(--font-mono); color: var(--ink-muted); }
 .segments { display: inline-flex; padding: 3px; background: var(--surface-subtle); border-radius: 18px; }
 .segments button {
   border: none; padding: 5px 9px; border-radius: 15px; color: var(--ink-secondary);
@@ -479,6 +488,11 @@ select { height: 36px; cursor: pointer; }
 }
 #video-viewport.zoomed { cursor: grab; touch-action: none; }
 #video-viewport.zoomed:active { cursor: grabbing; }
+#video-viewport.box-zoom { cursor: crosshair; touch-action: none; }
+#video-selection {
+  position: absolute; pointer-events: none; border: 2px solid var(--accent);
+  background: rgb(217 75 31 / 16%); border-radius: 3px;
+}
 #practice-video {
   position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
   transform-origin: center center; pointer-events: none;
@@ -494,6 +508,11 @@ select { height: 36px; cursor: pointer; }
 #open-video-btn { margin-left: auto; }
 #bookmarks-strip { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--border-strong); }
 #bookmark-title { font-size: 14px; margin-right: 8px; }
+#bookmark-templates { margin-top: 8px; }
+#bookmark-templates button {
+  padding: 4px 9px; font-size: 12px; font-weight: 500; border-radius: 16px; color: var(--ink-secondary);
+}
+#bookmark-templates button:hover { background: var(--accent-soft); color: var(--accent-hover); }
 #bookmark-form input {
   flex: 1 1 170px; padding: 7px 10px; border: 1px solid var(--border);
   background: #fcfbf8; border-radius: 8px; font-size: 13px;
@@ -514,7 +533,7 @@ select { height: 36px; cursor: pointer; }
 .active .bookmark-jump strong { color: var(--accent-hover); }
 .bookmark-note { flex-basis: 100%; }
 .bookmark-delete { flex: none; padding: 3px 10px; font-size: 18px; }
-.uncached :is(canvas, .controls, .practice-row:not(.fine-controls), #step-controls, #bookmark-form input, #bm-save) {
+.uncached :is(canvas, .controls, .practice-row:not(.fine-controls), #step-controls, #bookmark-form input, #bm-save, #bookmark-templates) {
   display: none;
 }
 
@@ -529,12 +548,48 @@ select { height: 36px; cursor: pointer; }
 .immersive-practice canvas { height: 56px; }
 .immersive-practice :is(.controls, .practice-row + .practice-row, #practice-strip, #bookmarks-strip) { margin-top: 8px; }
 .immersive-practice :is(#practice-strip, #bookmarks-strip) { padding-top: 8px; }
-@media (min-width: 1120px) {
-  .immersive-practice #practice-strip:has(#open-video-btn[hidden]) {
-    display: grid; grid-template-columns: 1fr auto; align-items: center; column-gap: 12px;
+@media (min-width: 1280px) {
+  main { max-width: min(1160px, 92vw); }
+  main.expanded, main.video-open:not(.expanded) { max-width: min(1560px, 94vw); }
+  #songs { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; padding: 14px; }
+  #songs .empty { grid-column: 1 / -1; }
+  .track-row {
+    grid-template-columns: auto auto minmax(0, 1fr); grid-template-rows: 1fr auto; align-items: start;
+    padding: 14px; border: 1px solid var(--border); border-radius: 12px; background: #FCFBF8;
   }
-  .immersive-practice #practice-strip .fine-controls { margin-top: 0; }
-  .immersive-practice :is(.fine-controls + .practice-row, #bookmarks-strip) { grid-column: 1 / -1; }
+  .actions { grid-column: 1 / -1; align-self: end; padding-top: 8px; border-top: 1px dashed var(--border); }
+  main.video-open:not(.expanded) { margin-top: 20px; }
+  main.video-open:not(.expanded) #playback {
+    display: grid; grid-template-columns: minmax(0, 1fr) clamp(380px, 28vw, 440px);
+    gap: 18px; align-items: start; scroll-margin-top: 16px;
+  }
+  .video-open .playback-side {
+    position: sticky; top: 16px; max-height: calc(100dvh - 32px); overflow-y: auto;
+    padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-md); background: #FCFBF8;
+  }
+  .video-open #practice-strip { margin: 0; padding: 0; border: 0; }
+  .video-open #practice-rates, .video-open #step-controls { width: 100%; }
+  .video-open #practice-rates button { padding-inline: 5px; }
+  .video-open #bookmark-form { display: grid; grid-template-columns: 1fr auto; }
+  .video-open :is(#bookmark-title, #bm-label) { grid-column: 1 / -1; }
+  .video-open #video-viewport {
+    max-height: calc(100dvh - 250px); max-width: calc((100dvh - 250px) * 16 / 9);
+  }
+  .video-open canvas { height: 56px; }
+  .video-open .controls { margin-top: 8px; }
+  body.immersive-practice main.shell {
+    width: 96vw; max-width: min(1840px, 96vw); padding-top: 0; margin: 0 auto;
+  }
+  body.immersive-practice .video-open .playback-main { container-type: inline-size; }
+  body.immersive-practice .video-open #video-viewport {
+    max-height: calc(100dvh - 175px); max-width: calc((100dvh - 175px) * 16 / 9);
+  }
+  body.immersive-practice .video-open canvas { height: 44px; }
+  body.immersive-practice .video-toolbar { margin-bottom: 6px; }
+  /* Reserve a second row for playback controls when the mixer wraps. */
+  @container (max-width: 1060px) {
+    body.immersive-practice .video-open #video-viewport { max-width: calc((100dvh - 220px) * 16 / 9); }
+  }
 }
 @media (max-width: 640px) {
   .video-toolbar { gap: 6px; }

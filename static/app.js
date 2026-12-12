@@ -7,7 +7,7 @@ const audio = $('audio');
 const practiceVideo = $('practice-video');
 const viewport = $('video-viewport');
 let videoMode = false, videoRequest = 0;
-let mirrored = false, zoom = 1, panX = 0, panY = 0, panStart;
+let mirrored = false, zoom = 1, panX = 0, panY = 0, boxZoomMode = false, videoDrag;
 function activeMedia() {
   return videoMode ? practiceVideo : audio;
 }
@@ -15,6 +15,7 @@ const canvas = $('waveform-canvas');
 const context = canvas.getContext('2d');
 const sessions = new Map();
 let track, baseBpm, activeBpm, offsetMs;
+let gridMode = 'constant';
 let neuralBeatFlags = [], neuralBeatLeds = [];
 let practiceRate = 1, countInEnabled = false, countIn = null;
 let loopA = null, loopB = null, loopEnabled = false, snapBars = true;
@@ -204,6 +205,28 @@ function renderHistory(items) {
     return entry;
   }));
 }
+// Repair older saved detections without smoothing already regularized beats again.
+function regularizeBeats(beats, period) {
+  const kept = [], filled = [];
+  for (const [i, t] of beats.entries()) {
+    const last = kept.at(-1);
+    if (!kept.length || t - last >= .68 * period) {
+      kept.push(t);
+    } else {
+      const predicted = kept.length > 1 ? kept.at(-2) + period : beats[i + 1] - period;
+      if (Math.abs(t - predicted) < Math.abs(last - predicted)) kept[kept.length - 1] = t;
+    }
+  }
+  for (const t of kept) {
+    const last = filled.at(-1), gap = t - last;
+    if (gap >= 1.5 * period && gap <= 4.5 * period) {
+      const steps = Math.round(gap / period);
+      for (let j = 1; j < steps; j++) filled.push(last + gap * j / steps);
+    }
+    filled.push(t);
+  }
+  return filled;
+}
 function selectTrack(item, saved = item) {
   stopPlayback();
   closeVideo();
@@ -212,7 +235,10 @@ function selectTrack(item, saved = item) {
   activeBookmark = null;
   loopEnabled = false;
   track = item;
-  neuralBeatFlags = Array.isArray(track.beats) ? track.beats.map(isDownbeatTime) : [];
+  gridMode = 'constant';
+  track.beats = regularizeBeats(track.beats || [], 60 / track.bpm);
+  neuralBeatFlags = track.beats.map(isDownbeatTime);
+  if (!neuralBeatFlags.includes(true)) neuralBeatFlags = track.beats.map((_, i) => i % 4 === 0);
   // Align pickup beats to the first detected downbeat, then reset at every downbeat.
   let barStart = Math.max(0, neuralBeatFlags.indexOf(true));
   neuralBeatLeds = neuralBeatFlags.map((strong, i) => {
@@ -302,17 +328,42 @@ for (const button of $('multipliers').children) {
 }
 function syncGrid() {
   cancelCountIn();
-  $('offset').textContent = (offsetMs > 0 ? '+' : '') + offsetMs + 'ms';
+  const canTrack = track.beats.length >= 4 && Math.abs(activeBpm - track.bpm) < .05;
+  if (!canTrack) gridMode = 'constant';
+  for (const button of $('beat-grid-mode').children) {
+    button.disabled = button.dataset.mode === 'tracked' && !canTrack;
+    button.setAttribute('aria-pressed', button.dataset.mode === gridMode);
+  }
+  const ms = Math.round(offsetMs);
+  $('offset').textContent = (ms > 0 ? '+' : '') + ms + 'ms';
   barAnchors = track.audio_url ? getBarAnchors() : [];
   updatePracticeBpm();
   updateLoop();
 }
-$('earlier').onclick = () => { offsetMs -= 20; syncGrid(); };
-$('later').onclick = () => { offsetMs += 20; syncGrid(); };
+for (const button of $('beat-grid-mode').children) {
+  button.onclick = () => { gridMode = button.dataset.mode; syncGrid(); };
+}
+$('earlier').onclick = () => { offsetMs -= 10; syncGrid(); };
+$('later').onclick = () => { offsetMs += 10; syncGrid(); };
 $('align').onclick = () => { offsetMs = 0; syncGrid(); };
+$('align-now').onclick = () => {
+  const now = activeMedia().currentTime;
+  let shift;
+  if (useNeuralBeats()) {
+    shift = Infinity;
+    neuralBeatFlags.forEach((strong, i) => {
+      if (strong && Math.abs(now - beatTime(i)) < Math.abs(shift)) shift = now - beatTime(i);
+    });
+  } else {
+    const bar = 240 / activeBpm;
+    const delta = now - beatTime(0);
+    shift = delta - Math.round(delta / bar) * bar;
+  }
+  offsetMs += shift * 1000;
+  syncGrid(); // updateLoop also restarts the click scheduler.
+};
 function useNeuralBeats() {
-  return Boolean(track && Array.isArray(track.beats) && track.beats.length >= 4 &&
-    Math.abs(activeBpm - track.bpm) < .05);
+  return gridMode === 'tracked';
 }
 function lowerBound(times, time) {
   let low = 0, high = times.length;
@@ -325,7 +376,8 @@ function lowerBound(times, time) {
 }
 function isDownbeatTime(t) {
   const times = track.downbeats || [];
-  return times[lowerBound(times, t - .06)] <= t + .06;
+  const tolerance = .15 * 60 / track.bpm;
+  return times[lowerBound(times, t - tolerance)] <= t + tolerance;
 }
 function beatTime(n) {
   if (useNeuralBeats()) return (track.beats[n] ?? Infinity) + offsetMs / 1000;
@@ -335,7 +387,7 @@ function nextBeat(time) {
   if (useNeuralBeats()) return lowerBound(track.beats, time - offsetMs / 1000);
   return Math.ceil((time - beatTime(0)) * activeBpm / 60);
 }
-const isStrongBeat = n => useNeuralBeats() ? neuralBeatFlags[n] : n % 4 === 0;
+const isStrongBeat = n => useNeuralBeats() ? neuralBeatFlags[n] : ((n % 4) + 4) % 4 === 0;
 
 // Practice speed affects only the media clock. The saved tempo and beat grid stay in song time.
 function updatePracticeBpm() {
@@ -364,8 +416,8 @@ function clampTime(time) {
   return Math.max(0, Math.min(track.duration, time));
 }
 function getBarAnchors() {
-  if (useNeuralBeats() && track.downbeats?.length >= 2) {
-    return track.downbeats.map(t => clampTime(t + offsetMs / 1000)).sort((a, b) => a - b);
+  if (useNeuralBeats()) {
+    return track.beats.filter((_, i) => neuralBeatFlags[i]).map(t => clampTime(t + offsetMs / 1000));
   }
   const anchors = [];
   const origin = track.beat_offset + offsetMs / 1000;
@@ -579,15 +631,46 @@ canvas.onkeydown = event => {
 };
 
 // The media element is the master clock. Cancel queued oscillators on any discontinuity.
-let ctx, enabled = false, running = false, timer, animation, beatIndex;
+let ctx, clickVolume, enabled = false, running = false, timer, animation, beatIndex;
 const queued = new Set();
 const metro = $('metro');
+const mute = $('media-mute');
+mute.onclick = () => {
+  const muted = !audio.muted;
+  audio.muted = practiceVideo.muted = muted;
+  mute.setAttribute('aria-pressed', muted);
+  mute.textContent = muted ? '静音' : '原声';
+  mute.title = muted ? '恢复原声' : '原声静音';
+};
+for (const slider of $('mixer-controls').querySelectorAll('input')) {
+  const key = 'TempoPulse.' + slider.id;
+  try {
+    slider.value = localStorage.getItem(key) ?? slider.value;
+  } catch { /* Storage may be blocked in private browsing. */ }
+  slider.oninput = () => {
+    if (slider.id === 'media-volume') {
+      audio.volume = practiceVideo.volume = slider.valueAsNumber / 100;
+    } else if (clickVolume) {
+      const gain = clickVolume.gain, now = ctx.currentTime;
+      gain.cancelScheduledValues(now);
+      gain.setValueAtTime(gain.value, now);
+      gain.linearRampToValueAtTime(.48 * slider.valueAsNumber / 100, now + .01);
+    }
+    try { localStorage.setItem(key, slider.value); } catch { /* Keep this session's mix. */ }
+  };
+}
+audio.volume = practiceVideo.volume = $('media-volume').valueAsNumber / 100;
 function clickAt(when, strong, queue) {
+  if (!clickVolume) {
+    clickVolume = ctx.createGain();
+    clickVolume.gain.value = .48 * $('metro-volume').valueAsNumber / 100;
+    clickVolume.connect(ctx.destination);
+  }
   const osc = ctx.createOscillator(), gain = ctx.createGain();
   osc.frequency.value = strong ? 1200 : 800;
-  gain.gain.setValueAtTime(.28, when);
+  gain.gain.setValueAtTime(1, when);
   gain.gain.exponentialRampToValueAtTime(.0001, when + .025);
-  osc.connect(gain).connect(ctx.destination);
+  osc.connect(gain).connect(clickVolume);
   queue.add(osc);
   osc.onended = () => queue.delete(osc);
   osc.start(when);
@@ -614,8 +697,8 @@ function schedule() {
   if (wrapLoop() || !enabled || activeMedia().paused || activeMedia().seeking) return;
   const now = activeMedia().currentTime;
   const end = loopEnabled ? loopB : track.duration;
-  beatIndex = Math.max(beatIndex, nextBeat(now - .01));
-  while (beatTime(beatIndex) <= now + .12 * practiceRate && beatTime(beatIndex) < end) {
+  if (beatTime(beatIndex) < now - .08 * practiceRate) beatIndex = nextBeat(now - .015);
+  while (beatTime(beatIndex) <= now + .15 * practiceRate && beatTime(beatIndex) < end) {
     const realDelay = Math.max(0, (beatTime(beatIndex) - now) / practiceRate);
     const osc = clickAt(ctx.currentTime + realDelay, isStrongBeat(beatIndex), queued);
     osc.flash = setTimeout(() => {
@@ -801,12 +884,19 @@ function updateVideoView() {
   panY = Math.max(-maxY, Math.min(maxY, panY));
   practiceVideo.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom}) scaleX(${mirrored ? -1 : 1})`;
   viewport.classList.toggle('zoomed', zoom > 1);
+  viewport.classList.toggle('box-zoom', boxZoomMode);
+  $('video-box-zoom').setAttribute('aria-pressed', boxZoomMode);
+  $('video-zoom-readout').textContent = zoom.toFixed(1) + '×';
   $('video-mirror').setAttribute('aria-pressed', mirrored);
   for (const button of $('video-zoom').children) {
     button.setAttribute('aria-pressed', +button.dataset.zoom === zoom);
   }
 }
 new ResizeObserver(updateVideoView).observe(viewport);
+$('video-box-zoom').onclick = () => {
+  boxZoomMode = !boxZoomMode;
+  updateVideoView();
+};
 $('video-mirror').onclick = () => {
   mirrored = !mirrored;
   updateVideoView();
@@ -817,41 +907,105 @@ for (const button of $('video-zoom').children) {
     updateVideoView();
   };
 }
+const selection = $('video-selection');
+function cancelVideoDrag() {
+  videoDrag = null;
+  selection.hidden = true;
+}
 function resetView() {
+  cancelVideoDrag();
+  boxZoomMode = false;
   zoom = 1;
   panX = panY = 0;
   updateVideoView();
 }
 $('video-reset-view').onclick = viewport.ondblclick = resetView;
-viewport.onclick = () => {
-  if (videoMode && zoom === 1) $('play-btn').click();
-};
-viewport.onpointerdown = event => {
-  if (zoom === 1 || !event.isPrimary) return;
-  viewport.setPointerCapture(event.pointerId);
-  panStart = {x: event.clientX - panX, y: event.clientY - panY};
-};
-viewport.onpointermove = event => {
-  if (!panStart || !viewport.hasPointerCapture(event.pointerId)) return;
-  panX = event.clientX - panStart.x;
-  panY = event.clientY - panStart.y;
+function clampZoom(value) {
+  return Math.max(1, Math.min(4, value));
+}
+viewport.addEventListener('wheel', event => {
+  if (!videoMode) return;
+  event.preventDefault();
+  const rect = viewport.getBoundingClientRect();
+  const mx = event.clientX - rect.left - rect.width / 2;
+  const my = event.clientY - rect.top - rect.height / 2;
+  const next = clampZoom(zoom * Math.exp(-event.deltaY * .002));
+  if (next <= 1.02) return resetView();
+  panX = mx - (mx - panX) * (next / zoom);
+  panY = my - (my - panY) * (next / zoom);
+  zoom = next;
   updateVideoView();
+}, {passive: false});
+viewport.onpointerdown = event => {
+  if (!videoMode || !event.isPrimary || event.button !== 0) return;
+  viewport.setPointerCapture(event.pointerId);
+  const rect = viewport.getBoundingClientRect();
+  videoDrag = {id: event.pointerId, rect, x: event.clientX - rect.left, y: event.clientY - rect.top,
+    panX, panY, box: boxZoomMode || event.shiftKey, moved: false};
 };
-viewport.onlostpointercapture = () => { panStart = null; };
+viewport.onpointermove = viewport.onpointerup = event => {
+  const drag = videoDrag;
+  if (!drag || drag.id !== event.pointerId) return;
+  const done = event.type === 'pointerup';
+  const {left, top, width, height} = drag.rect;
+  const x = event.clientX - left, y = event.clientY - top;
+  const dx = x - drag.x, dy = y - drag.y;
+  if (event.shiftKey && !drag.box) {
+    drag.box = true;
+    panX = drag.panX;
+    panY = drag.panY;
+    updateVideoView();
+  }
+  if (Math.hypot(dx, dy) >= 5) drag.moved = true;
+  if (drag.box) {
+    const endX = Math.max(0, Math.min(width, x)), endY = Math.max(0, Math.min(height, y));
+    const rw = Math.abs(endX - drag.x), rh = Math.abs(endY - drag.y);
+    if (!done) {
+      selection.hidden = false;
+      Object.assign(selection.style, {
+        left: Math.min(drag.x, endX) + 'px', top: Math.min(drag.y, endY) + 'px',
+        width: rw + 'px', height: rh + 'px'
+      });
+    } else if (rw >= 16 && rh >= 16) {
+      const cx = (drag.x + endX - width) / 2, cy = (drag.y + endY - height) / 2;
+      const next = clampZoom(zoom * Math.min(width / rw, height / rh));
+      panX = (panX - cx) * (next / zoom);
+      panY = (panY - cy) * (next / zoom);
+      zoom = next;
+      boxZoomMode = false;
+      updateVideoView();
+    }
+  } else if (drag.moved && zoom > 1) {
+    panX = drag.panX + dx;
+    panY = drag.panY + dy;
+    updateVideoView();
+  }
+  if (done) {
+    cancelVideoDrag();
+    if (!drag.moved) $('play-btn').click();
+  }
+};
+viewport.onpointercancel = viewport.onlostpointercapture = cancelVideoDrag;
 
 function releaseVideo() {
+  cancelVideoDrag();
   switchMedia(false);
   practiceVideo.onloadedmetadata = practiceVideo.onerror = null;
   practiceVideo.removeAttribute('src');
   practiceVideo.load();
+}
+function showVideoStage(visible) {
+  $('video-stage').hidden = !visible;
+  $('open-video-btn').hidden = visible;
+  document.querySelector('main').classList.toggle('video-open', visible);
+  $('result-stage').classList.toggle('video-open', visible);
 }
 function closeVideo() {
   videoRequest++;
   setImmersive(false);
   if ($('video-stage').hidden) return;
   releaseVideo();
-  $('video-stage').hidden = true;
-  $('open-video-btn').hidden = false;
+  showVideoStage(false);
   mirrored = false;
   resetView();
 }
@@ -868,9 +1022,8 @@ async function openVideo(quality) {
   const version = ++videoRequest;
   const local = track.has_video && track.source_type !== 'yt-dlp';
   const status = $('video-status');
-  $('video-stage').hidden = false;
+  showVideoStage(true);
   $('immersive-exit').hidden = true;
-  $('open-video-btn').hidden = true;
   $('video-quality').hidden = local;
   function showStatus(message, loading = false) {
     status.textContent = message;
@@ -881,7 +1034,8 @@ async function openVideo(quality) {
     }
   }
   showStatus(local ? '正在加载视频…' : `正在加载 ${quality}P 视频流…`, true);
-  $('video-stage').scrollIntoView({block: 'nearest'});
+  if (window.matchMedia('(min-width: 1280px)').matches) $('playback').scrollIntoView({block: 'start'});
+  else $('video-stage').scrollIntoView({block: 'nearest'});
   try {
     const url = local ? track.audio_url : (await request('/api/fetch-video', 'POST', {
       url: track.source_url || track.canonical_url, quality
@@ -957,6 +1111,19 @@ function renderBookmarks() {
     chip.append(jump, remove);
     return chip;
   }));
+}
+for (const button of $('bookmark-templates').children) {
+  button.onclick = () => {
+    const name = button.textContent;
+    let next = 1;
+    for (const {label} of track.bookmarks || []) {
+      const numbered = label.match(/^(.+) (\d+)$/);
+      if (label === name) next = Math.max(next, 2);
+      if (numbered?.[1] === name) next = Math.max(next, Number(numbered[2]) + 1);
+    }
+    $('bm-label').value = next === 1 ? name : name + ' ' + next;
+    $('bm-note').focus();
+  };
 }
 $('bookmark-form').onsubmit = async event => {
   event.preventDefault();
@@ -1311,11 +1478,11 @@ function renderLibrary() {
   if (sort !== 'updated_desc') matches.sort((a, b) => sort === 'bpm_asc' ? a.bpm - b.bpm : b.bpm - a.bpm);
   for (const id of selectedIds) if (!matches.some(item => item.id === id)) selectedIds.delete(id);
   updateSelection();
-  $('tracks').replaceChildren(...matches.map(trackRow));
+  $('songs').replaceChildren(...matches.map(trackRow));
   if (!matches.length) {
     const empty = element('div', 'empty', '曲库暂无匹配记录');
     if (artistFilter || tagFilter || bandIndex || q) empty.append(action('重置筛选', resetFilters));
-    $('tracks').append(empty);
+    $('songs').append(empty);
   }
 }
 

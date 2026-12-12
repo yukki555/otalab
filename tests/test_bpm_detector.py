@@ -153,6 +153,31 @@ def test_neural_frame_quantization(tempo):
     assert times == beats.tolist() and downbeats == beats[::4].tolist()
 
 
+def test_regularize_neural_beats():
+    beats = [-.1, .42, .5, 1, 1.09, 2, 3.5, 4.5, 5.5, 8, 8.5, 10]
+    downbeats = [-.1, .49, .51, 1.54, 3.2, 5.5, 6.5, 10]
+    grid, strong = bpm_engine._regularize_neural_beats(beats[::-1], downbeats, .5, 9)
+    np.testing.assert_allclose(grid, np.r_[0:6:.5, 8:9.5:.5])
+    np.testing.assert_allclose(strong, [0, .5, 1.5, 5.5, 9])
+
+
+def test_regularized_neural_phase(monkeypatch):
+    beats = np.round(np.arange(.3, 60, 60 / 160) * 50) / 50
+    downbeats = beats[::4]
+    raw = _summarize_neural_beats(beats, downbeats, 60)
+    clean = _summarize_neural_beats(beats, downbeats, 60, regularize=True)
+    assert clean[:4] == raw[:4]
+    assert clean[0] == pytest.approx(160, abs=.1)
+    assert clean[3] == pytest.approx(.3, abs=.01)
+    assert np.var(np.diff(clean[4])) < np.var(np.diff(beats))
+    assert clean[5] == clean[4][::4]
+    pcm = np.ones(60 * bpm_engine.SR, dtype=np.float32)
+    monkeypatch.setattr(bpm_engine, "_decode", lambda path, limit: (pcm, 60))
+    monkeypatch.setattr(bpm_engine, "_get_beat_this_tracker", lambda: lambda samples, sr: (beats, downbeats))
+    result = analyze_audio_file("quantized.wav", backend="beat_this")
+    assert (result.beats, result.downbeats) == clean[4:]
+
+
 def test_neural_offset_uses_downbeats():
     beats = np.arange(.3, 60, .5)
     # Offbeat timing differs enough to distinguish the two phase estimates.
@@ -403,6 +428,11 @@ def test_http_endpoints(api):
     assert "media-src 'self' https: http:" in csp
     assert "frame-src https://player.bilibili.com https://www.youtube-nocookie.com https://www.youtube.com;" in csp
     assert status == 200 and b'url-input' in body
+    status, script, _ = api("/static/app.js")
+    assert status == 200
+    for control in ("beat-grid-mode", "align-now", "mixer-controls", "video-box-zoom", "bookmark-templates"):
+        assert body.count(f'id="{control}"'.encode()) == 1
+        assert control.encode() in script
     assert api("/static/style.css")[0] == 200
     assert api("/static/%2e%2e/server.py")[0] == 404
     status, health, _ = api("/api/health")
