@@ -1,0 +1,460 @@
+from contextlib import nullcontext
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
+import json
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+from threading import Thread
+from types import SimpleNamespace
+from urllib.parse import quote
+import wave
+
+import numpy as np
+import pytest
+
+import bpm_engine
+from bpm_engine import AudioAnalysisError, _summarize_neural_beats, analyze_audio_file
+import server
+import url_fetcher as fetcher
+
+ROOT = Path(__file__).resolve().parents[1]
+RATE = 22050
+
+
+def percussion(onsets, seconds):
+    samples = np.zeros(int(seconds * RATE))
+    t = np.arange(int(.09 * RATE)) / RATE
+    click = (np.sin(2 * np.pi * 100 * t) + .6 * np.sin(2 * np.pi * 1400 * t)) * np.exp(-55 * t)
+    for i, onset in enumerate(onsets):
+        start = round(onset * RATE)
+        samples[start:start + len(t)] = click * (1 if i % 4 == 0 else .8)
+    return samples
+
+
+def wav_bytes(samples):
+    data = BytesIO()
+    with wave.open(data, "wb") as out:
+        out.setparams((1, 2, RATE, 0, 'NONE', ''))
+        out.writeframes((samples * 17500).astype('<i2').tobytes())
+    return data.getvalue()
+
+
+def clicks(bpm=128, seconds=16, offset=.19):
+    onsets = np.arange(offset, seconds - .09, 60 / bpm) if bpm else []
+    return wav_bytes(percussion(onsets, seconds))
+
+
+@pytest.fixture
+def folder():
+    with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+        yield Path(directory)
+
+
+@pytest.mark.parametrize("tempo", [76, 96, 120, 128, 133, 150, 160, 170])
+def test_tempo(tempo, folder):
+    path = folder / "click.wav"
+    path.write_bytes(clicks(tempo))
+    result = analyze_audio_file(path, backend="dsp")
+    assert result.engine == "dsp" and result.beats == result.downbeats == []
+    assert abs(result.bpm - tempo) <= 1.2
+    assert 0 <= result.beat_offset < 60 / result.bpm
+    assert abs(result.beat_offset - .19) <= .06
+    assert 0 <= result.confidence <= 1
+    assert result.confidence_label in ("高", "中", "低")
+    assert len(result.waveform) == 240 and max(result.waveform) == 1 and min(result.waveform) >= 0
+    assert 1 <= len(result.candidates) <= 4 and result.candidates[0]["bpm"] == result.bpm
+    assert result.candidates[0]["score"] == 1.0
+    for i, candidate in enumerate(result.candidates):
+        assert all(abs(candidate["bpm"] / old["bpm"] - 1) >= .04 for old in result.candidates[:i])
+
+
+def test_jittered_tempo(folder):
+    rng = np.random.default_rng(160)
+    period = 60 / 160
+    # Shift the phase between sections so a single full-track Fourier sum cancels.
+    onsets = np.arange(.1, 240, period)
+    onsets += (onsets // 30 - 3.5) * period / 8
+    onsets += rng.uniform(-.008, .008, onsets.size)
+    samples = percussion(onsets[(onsets > 0) & (onsets < 239.9)], 240)
+    samples += rng.normal(0, .002, samples.size)
+    path = folder / "jitter.wav"
+    path.write_bytes(wav_bytes(samples))
+    assert abs(analyze_audio_file(path, backend="dsp").bpm - 160) <= .6
+
+
+def test_confidence_discrimination(folder):
+    rng = np.random.default_rng(128)
+    steady = percussion(np.arange(.19, 59.91, 60 / 128), 60)
+    intervals = rng.uniform(.2, .74, 300).cumsum()
+    random = percussion(intervals[intervals < 59.91], 60)
+    random += rng.normal(0, .01, random.size)
+    random *= np.sqrt(np.mean(steady ** 2) / np.mean(random ** 2))
+    changing = (60 / np.linspace(100, 156, 128)).cumsum()
+    drifting = percussion(changing[changing < 59.91], 60)
+
+    def analyze(name, samples):
+        path = folder / name
+        path.write_bytes(wav_bytes(samples))
+        return analyze_audio_file(path, backend="dsp")
+
+    clear = analyze("steady.wav", steady)
+    noisy = analyze("random.wav", random)
+    unstable = analyze("drifting.wav", drifting)
+    assert clear.confidence >= .80 and clear.confidence_label == "高"
+    assert noisy.confidence < .45 and noisy.confidence_label == "低"
+    assert clear.confidence - unstable.confidence >= .15
+
+
+def test_quiet_intro(folder):
+    intro = np.random.default_rng(120).normal(0, .002, 10 * RATE)
+    music = percussion(np.arange(.19, 34.91, 60 / 120), 35)
+    path = folder / "intro.wav"
+    path.write_bytes(wav_bytes(np.concatenate((intro, music))))
+    assert abs(analyze_audio_file(path, backend="dsp").bpm - 120) <= .8
+
+
+def test_duration_limit(folder, monkeypatch):
+    path = folder / "track"
+    path.write_bytes(clicks(seconds=10))
+    analysis = analyze_audio_file(path, max_analyze_seconds=6, backend="dsp")
+    assert analysis.analyzed_duration == 6
+    if shutil.which("ffprobe"):
+        assert analysis.duration == 10
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    assert analyze_audio_file(path, max_analyze_seconds=6, backend="dsp").duration == 6
+
+
+@pytest.mark.parametrize("data", [clicks(0, 5), clicks(120, 2), b"invalid"])
+def test_invalid_audio(folder, data):
+    path = folder / "test.wav"
+    path.write_bytes(data)
+    with pytest.raises(AudioAnalysisError):
+        analyze_audio_file(path, backend="dsp")
+
+
+@pytest.mark.parametrize("tempo", [165.0, 160.0])
+def test_neural_frame_quantization(tempo):
+    beats = np.round(np.arange(.3, 180.0, 60 / tempo) * 50) / 50
+    bpm, candidates, confidence, _, times, downbeats = _summarize_neural_beats(beats, beats[::4], 180)
+    assert bpm == pytest.approx(tempo, abs=.1)
+    assert candidates[0] == {"bpm": bpm, "score": 1.0}
+    assert confidence >= .85
+    assert times == beats.tolist() and downbeats == beats[::4].tolist()
+
+
+def test_neural_offset_uses_downbeats():
+    beats = np.arange(.3, 60, .5)
+    # Offbeat timing differs enough to distinguish the two phase estimates.
+    beats[np.arange(len(beats)) % 4 != 0] += .04
+    result = _summarize_neural_beats(beats, beats[::4], 60)
+    assert result[3] == pytest.approx(.3, abs=.02)
+    assert _summarize_neural_beats(beats, beats[:1], 60)[3] == pytest.approx(.33, abs=.005)
+
+
+def test_neural_confidence(monkeypatch):
+    steady = np.arange(.2, 60, .5)
+    irregular = steady + np.random.default_rng(42).uniform(-.12, .12, steady.size)
+    pcm = np.ones(60 * bpm_engine.SR, dtype=np.float32)
+    monkeypatch.setattr(bpm_engine, "_decode", lambda path, limit: (pcm, 60))
+
+    def tracker(samples, sr):
+        assert samples is pcm and sr == bpm_engine.SR
+        assert bpm_engine._INFER_LOCK.locked()
+        return steady, steady[::4]
+
+    monkeypatch.setattr(bpm_engine, "_get_beat_this_tracker", lambda: tracker)
+    result = analyze_audio_file("steady.wav")
+    assert result.engine == "beat_this" and result.bpm == 120
+    assert result.confidence >= .85 and result.confidence_label == "高"
+    assert result.beats == np.round(steady, 3).tolist() and result.downbeats == result.beats[::4]
+    noisy = _summarize_neural_beats(irregular, irregular[::4], 60)
+    assert result.confidence - noisy[2] >= .20
+
+
+def test_neural_candidates_and_bounds():
+    beats = np.r_[0, np.cumsum([.6] * 20 + [1.2] * 5)]
+    result = _summarize_neural_beats(beats[::-1, None], np.array([20, 2.4004, -.1]), 18)
+    assert result[1] == [{"bpm": 100, "score": 1.0}, {"bpm": 50, "score": .25},
+                         {"bpm": 200, "score": .55}]
+    assert result[4] == np.round(beats, 3).tolist()
+    assert result[5] == [0, 2.4, 18]
+
+
+@pytest.mark.parametrize("beats", [[], [0, .5, 1], [0, .5, 1, 1.5], [0, .5, 1, 1.5, 5]])
+def test_neural_insufficient_intervals(beats):
+    assert _summarize_neural_beats(np.array(beats), np.array([]), 6) is None
+
+
+def test_neural_fallback(monkeypatch):
+    pcm = np.ones(4 * bpm_engine.SR, dtype=np.float32)
+    monkeypatch.setattr(bpm_engine, "_decode", lambda path, limit: (pcm, 4))
+    monkeypatch.setattr(bpm_engine, "_tempo", lambda env: (120, [], .8, .1))
+
+    def fail(samples, sr):
+        raise RuntimeError("inference failed")
+
+    for tracker in (None, fail):
+        monkeypatch.setattr(bpm_engine, "_get_beat_this_tracker", lambda: tracker)
+        assert analyze_audio_file("track").engine == "dsp"
+        with pytest.raises(AudioAnalysisError):
+            analyze_audio_file("track", backend="beat_this")
+    monkeypatch.setattr(bpm_engine, "_get_beat_this_tracker", lambda: lambda pcm, sr: ([0, .5, 1], []))
+    result = analyze_audio_file("track", backend="beat_this")
+    assert result.engine == "dsp" and result.beats == result.downbeats == []
+
+
+@pytest.mark.parametrize("url", [
+    "", "not a url", "https://", "http://:123", "https://[::1", "http://example.com:abc",
+    "file:///etc/passwd", "javascript:alert(1)", "ftp://test", "http://127.0.0.1/a.mp3",
+    "http://169.254.169.254/latest", "http://10.0.0.1/a.mp3", "http://[::1]/",
+    "http://[::ffff:127.0.0.1]/", "http://0.0.0.0", "http://224.0.0.1", "http://[fe80::1]/",
+    "http://user@127.0.0.1", "http://[ff02::1]/", "http://192.168.1.1/"
+])
+def test_invalid_url(url):
+    with pytest.raises(fetcher.UrlFetchError) as error:
+        fetcher.validate_public_url(url)
+    assert error.value.status_code == 400
+
+
+def test_mixed_dns(monkeypatch):
+    addresses = [(2, 1, 6, "", (ip, 80)) for ip in ("1.1.1.1", "10.0.0.1")]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: addresses)
+    with pytest.raises(fetcher.UrlFetchError):
+        fetcher.validate_public_url("https://media.example/music")
+
+
+def test_proxy_fake_ip_domain_allowed_but_literal_blocked(monkeypatch):
+    fake_addr = [(2, 1, 6, "", ("198.18.1.177", 443))]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: fake_addr)
+    assert fetcher.validate_public_url("https://www.bilibili.com/video/BV1test") == "https://www.bilibili.com/video/BV1test"
+    with pytest.raises(fetcher.UrlFetchError):
+        fetcher.validate_public_url("http://198.18.1.177/song.mp3")
+
+
+AUDIO = clicks()
+
+
+class FixtureHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/redirect" or self.path.startswith("/loop"):
+            self.send_response(302)
+            self.send_header("Location", "/song.wav" if self.path == "/redirect" else self.path + "x")
+            self.end_headers()
+            return
+        media = AUDIO
+        mime = "audio/wav"
+        if self.path == "/page":
+            mime = "text/html"
+            media = b'<html><head><title>Tempo test</title></head><body><audio src="/song.wav"></audio></body></html>'
+        if self.path == "/song.wav":
+            mime = "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Disposition", 'inline; filename="demo.wav"')
+        if self.path != "/stream":
+            self.send_header("Content-Length", str(len(media)))
+        self.end_headers()
+        try:
+            self.wfile.write(media)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+@pytest.fixture
+def serve(monkeypatch):
+    servers = []
+    local = {}
+
+    class LocalSocket(socket.socket):
+        def setsockopt(self, level, option, *args):
+            if (level, option) != (socket.IPPROTO_TCP, socket.TCP_NODELAY):
+                super().setsockopt(level, option, *args)
+
+    def connect(address, *args, **kwargs):
+        # Exercise the same HTTP parser and response stream without a listening port.
+        client, peer = socket.socketpair()
+        client = LocalSocket(fileno=client.detach())
+        client.settimeout(15)
+        local[address].process_request(peer, ("127.0.0.1", 0))
+        return client
+
+    def start(handler):
+        try:
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        except PermissionError:
+            port = 18080 + len(local)
+            address = ("127.0.0.1", port)
+            local[address] = ThreadingHTTPServer(address, handler, bind_and_activate=False)
+            monkeypatch.setattr(socket, "create_connection", connect)
+            return port
+        servers.append(httpd)
+        Thread(target=httpd.serve_forever, args=(.02,), daemon=True).start()
+        return httpd.server_port
+
+    yield start
+    for httpd in servers:
+        httpd.shutdown()
+        httpd.server_close()
+    for httpd in local.values():
+        httpd.server_close()
+
+
+@pytest.fixture
+def url(serve, folder, monkeypatch):
+    monkeypatch.setattr(fetcher, "ROOT", folder)
+    return f"http://127.0.0.1:{serve(FixtureHandler)}"
+
+
+def test_direct(url):
+    audio = fetcher.fetch_audio_from_url(url + "/redirect", allow_private_for_tests=True)
+    try:
+        assert audio.file_path.read_bytes() == AUDIO
+        assert audio.title == "demo.wav" and audio.source_type == "direct"
+    finally:
+        shutil.rmtree(audio.temp_dir)
+
+
+@pytest.mark.parametrize("path,code", [("/song.wav", 413), ("/stream", 413), ("/loop", 422), ("/page", 422)])
+def test_download_errors(url, folder, monkeypatch, path, code):
+    monkeypatch.setattr(fetcher, "find_yt_dlp", lambda: None)
+    with pytest.raises(fetcher.UrlFetchError) as error:
+        fetcher.fetch_audio_from_url(url + path, max_bytes=100, allow_private_for_tests=True)
+    assert error.value.status_code == code
+    assert not list(folder.iterdir())
+
+
+def test_redirect_guard():
+    req = fetcher.request.Request("https://example.com/")
+    with pytest.raises(fetcher.UrlFetchError):
+        fetcher._Redirect(False).redirect_request(req, None, 302, "", {}, "http://127.0.0.1")
+
+
+def test_webpage_secondary_host_guard(monkeypatch):
+    # Simulate the SOCKS handshake used by yt-dlp, with no outbound network access.
+    monkeypatch.setattr(socket, "create_connection", lambda *a: pytest.fail("内网连接未被拦截"))
+    client, peer = socket.socketpair()
+    with client, peer:
+        client.settimeout(2)
+        worker = Thread(target=fetcher._MediaProxy,
+                        args=(peer, ("127.0.0.1", 0), SimpleNamespace(allow_private=False)))
+        worker.start()
+        client.sendall(bytes([5, 1, 0]))
+        assert client.recv(2) == bytes([5, 0])
+        client.sendall(bytes([5, 1, 0, 1, 127, 0, 0, 1, 0, 80]))
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+
+
+def test_webpage(url, monkeypatch):
+    def fake_run(args, **kwargs):
+        assert args[-2:] == ["--", url + "/page"]
+        assert "--no-playlist" in args and kwargs["timeout"] == 60
+        Path(args[args.index("-o") + 1].replace("%(ext)s", "wav")).write_bytes(AUDIO)
+        return subprocess.CompletedProcess(args, 0, '{"title":"测试音频"}')
+
+    monkeypatch.setattr(fetcher, "find_yt_dlp", lambda: "yt-dlp")
+    monkeypatch.setattr(fetcher, "_media_proxy", lambda _: nullcontext("socks5h://127.0.0.1:1234"))
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    audio = fetcher.fetch_audio_from_url(url + "/page", allow_private_for_tests=True)
+    assert audio.title == "测试音频" and audio.source_type == "yt-dlp"
+    assert audio.file_path.read_bytes() == AUDIO
+
+
+@pytest.fixture
+def api(serve, folder, monkeypatch):
+    monkeypatch.setattr(server, "analyze_audio_file", lambda path: analyze_audio_file(path, backend="dsp"))
+    port = serve(server.Handler)
+    cache = server.AudioCache()
+    monkeypatch.setattr(server, "CACHE", cache)
+    monkeypatch.setattr(server, "ROOT", folder)
+
+    def call(path, body=None, headers=None):
+        with_connection = HTTPConnection("127.0.0.1", port, timeout=15)
+        try:
+            with_connection.request("GET" if body is None else "POST", path, body, headers or {})
+            response = with_connection.getresponse()
+            data = response.read()
+            if response.getheader("Content-Type").startswith("application/json"):
+                data = json.loads(data)
+            return response.status, data, response.headers
+        finally:
+            with_connection.close()
+
+    yield call
+    cache.clear()
+
+
+def test_http_endpoints(api):
+    status, body, _ = api("/")
+    assert status == 200 and b'url-input' in body
+    assert api("/static/style.css")[0] == 200
+    assert api("/static/%2e%2e/server.py")[0] == 404
+    status, health, _ = api("/api/health")
+    assert status == 200 and health["ok"] and health["ffmpeg"] and isinstance(health["yt_dlp"], bool)
+    assert isinstance(health["beat_this"], bool)
+    status, result, _ = api("/api/analyze-upload", AUDIO, {"X-Filename": quote("测试.wav"), "Content-Type": "audio/wav"})
+    assert status == 200 and result["source_type"] == "upload" and result["title"] == "测试.wav"
+    assert result["engine"] == "dsp" and result["beats"] == result["downbeats"] == []
+    assert abs(result["bpm"] - 128) < 1
+    path = result["audio_url"]
+    status, data, headers = api(path)
+    assert status == 200 and data == AUDIO and headers["Accept-Ranges"] == "bytes"
+    for requested, expected in [("0-1023", AUDIO[:1024]), ("1024-", AUDIO[1024:]), ("-17", AUDIO[-17:])]:
+        status, data, headers = api(path, headers={"Range": "bytes=" + requested})
+        assert status == 206 and data == expected
+        assert headers["Content-Range"].endswith("/" + str(len(AUDIO)))
+    assert api(path, headers={"Range": "bytes=99999999-"})[0] == 416
+    assert api("/api/audio/unknown")[0] == 404
+    status, error, _ = api("/api/analyze-url", b'{"url":"http://127.0.0.1/test.mp3"}')
+    assert status == 400 and "公网" in error["error"]
+    assert api("/api/analyze-url", b"bad-json")[0] == 400
+    assert api("/api/analyze-upload", b"bad-audio")[0] == 422
+    assert api("/api/analyze-upload", b"x", {"Content-Length": str(fetcher.MAX_BYTES + 1)})[0] == 413
+
+
+def test_multipart(api):
+    body = (b'--pulse\r\nContent-Disposition: form-data; name="file"; filename="drums.wav"\r\n'
+            b'Content-Type: audio/wav\r\n\r\n' + AUDIO + b'\r\n--pulse--\r\n')
+    status, result, _ = api("/api/analyze-upload", body, {"Content-Type": "multipart/form-data; boundary=pulse"})
+    assert status == 200 and result["title"] == "drums.wav"
+    assert api(result["audio_url"])[1] == AUDIO
+
+
+def test_api_direct(api, url, monkeypatch):
+    monkeypatch.setattr(server, "fetch_audio_from_url",
+                        lambda source: fetcher.fetch_audio_from_url(source, allow_private_for_tests=True))
+    status, result, _ = api("/api/analyze-url", json.dumps({"url": url + "/song.wav"}))
+    assert status == 200 and result["source_type"] == "direct"
+    assert api(result["audio_url"])[1] == AUDIO
+
+
+def test_lru(folder):
+    cache = server.AudioCache()
+    assert cache.max_entries == 2
+    tokens = []
+    for i in range(3):
+        directory = folder / str(i)
+        directory.mkdir()
+        path = directory / "audio"
+        path.write_bytes(b"test")
+        if i == 2:
+            cache.open(tokens[0])[0].close()
+        tokens.append(cache.add(fetcher.FetchedAudio(path, "test", "", "direct", "audio/wav", directory)))
+    assert (folder / "0").exists() and not (folder / "1").exists() and (folder / "2").exists()
+    cache.clear()
+    assert not list(folder.iterdir())
+
+
+def test_cleanup_stale_temp_dirs(folder):
+    (folder / "bpm_url_old").mkdir()
+    (folder / "bpm_upload_old").mkdir()
+    keep_dir = folder / "static"
+    keep_dir.mkdir()
+    server.cleanup_stale_temp_dirs(folder)
+    assert not (folder / "bpm_url_old").exists()
+    assert not (folder / "bpm_upload_old").exists()
+    assert keep_dir.exists()

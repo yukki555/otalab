@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BPM 测速台 · TempoPulse</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/style.css">
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <svg class="sprites" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="link" viewBox="0 0 24 24"><path d="M10 7 13 4a5 5 0 0 1 7 7l-3 3M14 17l-3 3a5 5 0 0 1-7-7l3-3M8 16l8-8"/></symbol>
+    <symbol id="file" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h5l3 4h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7h10"/></symbol>
+    <symbol id="pulse" viewBox="0 0 24 24"><path d="M2 10v4m4-8v12m4-16v20m4-14v8m4-11v14m4-9v4"/></symbol>
+    <symbol id="tap" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r="9"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="M6 4v16l14-8z" fill="currentColor"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="4"/></symbol>
+    <symbol id="reset" viewBox="0 0 24 24"><path d="M4 4v6h6M4 10a8.25 8.25 0 1 1 1 7"/></symbol>
+  </svg>
+  <main>
+    <header>
+      <div class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+      <h1>BPM 测速台</h1>
+      <span class="subtitle">网址解析 · 音频测速 · 节拍核对</span>
+      <div id="health" role="status">检查音频引擎…</div>
+    </header>
+
+    <section class="panel input-panel" aria-label="音频输入">
+      <div role="tablist" aria-label="输入方式">
+        <button id="url-tab" role="tab" aria-selected="true" aria-controls="url-panel"><svg><use href="#link"/></svg>输入网址</button>
+        <button id="upload-tab" role="tab" aria-selected="false" aria-controls="upload-panel" tabindex="-1"><svg><use href="#file"/></svg>本地音频</button>
+        <button id="tap-tab" role="tab" aria-selected="false" aria-controls="tap-panel" tabindex="-1"><svg><use href="#tap"/></svg>手动打拍</button>
+        <span class="ticks" aria-hidden="true"></span>
+      </div>
+      <form id="url-panel" role="tabpanel" aria-labelledby="url-tab" novalidate>
+        <div class="url-row">
+          <div class="field">
+            <input id="url-input" type="url" aria-label="歌曲网址" aria-describedby="url-help" placeholder="粘贴歌曲网址，例如 B站 / YouTube / SoundCloud 或音频直链..." autocomplete="url" spellcheck="false" required>
+            <button type="button" id="clear" aria-label="清空网址" hidden>×</button>
+          </div>
+          <button class="primary" id="analyze-url-btn" type="submit"><svg><use href="#pulse"/></svg>检测 BPM</button>
+        </div>
+        <p id="url-help">支持 MP3/WAV/FLAC 等直链及常见视频/音乐网页，单文件上限 50MB</p>
+      </form>
+      <div id="upload-panel" role="tabpanel" aria-labelledby="upload-tab" hidden>
+        <div id="dropzone">
+          <input hidden id="file-input" type="file" accept="audio/*,video/*,.flac,.opus,.m4a,.wav">
+          <button id="choose">选择音频文件</button>
+          <span>或拖放音频到这里，最大 50MB</span>
+        </div>
+      </div>
+      <div id="tap-panel" role="tabpanel" aria-labelledby="tap-tab" hidden>
+        <button id="tap-pad"><svg><use href="#tap"/></svg>点击或按空格键打拍子</button>
+        <div class="tap-stats" aria-live="polite">
+          <div><strong id="tap-bpm">--.-</strong> BPM</div>
+          <span id="tap-count">已打拍 0 次</span><span id="stability">稳定度 —</span>
+        </div>
+        <button id="tap-reset">重置</button>
+      </div>
+    </section>
+
+    <div id="loading" role="status" aria-live="polite" hidden></div>
+    <div id="error" role="alert" hidden><span></span><button id="retry">重新输入</button></div>
+    <ol id="guide" aria-label="使用步骤">
+      <li>
+        <svg viewBox="0 0 80 56" aria-hidden="true">
+          <rect x="13" y="8" width="54" height="40" rx="5"/><path d="M13 19h54M19 14h1m4 0h1m4 0h1"/>
+          <g transform="translate(40 33) rotate(-40)"><path d="M-3-5h-6a5 5 0 0 0 0 10h6M3-5h6a5 5 0 0 1 0 10H3M-6 0H6"/></g>
+        </svg>
+        <span><b>1.</b> 粘贴链接</span>
+      </li>
+      <li>
+        <svg viewBox="0 0 80 56" aria-hidden="true">
+          <path class="fine" d="M6 10h68M6 46h68M6 28h68" stroke-dasharray="1 4"/>
+          <path stroke-width="3" d="M8 26v4m5-9v14m5-20v26m5-22v18m5-13v8m5-15v22m5-32v42m5-37v32m5-23v14m5-17v20m5-24v28m5-19v10m5-8v6"/>
+        </svg>
+        <span><b>2.</b> 自动识别 BPM</span>
+      </li>
+      <li>
+        <svg viewBox="0 0 80 56" aria-hidden="true">
+          <path d="M20 49 33 7h14l13 42zM23 40h34M40 40l16-29M37 13h6m-6 6h6m-6 6h5"/>
+          <path d="m47 21 6 3 2-4-6-3z" fill="currentColor"/><path class="fine" d="m24 22-6-4m5 10-8-1m43 1 7-3"/>
+        </svg>
+        <span><b>3.</b> 开节拍器试听核对</span>
+      </li>
+    </ol>
+
+    <section class="panel" id="result-stage" aria-label="检测结果" hidden>
+      <div class="hero">
+        <div aria-live="polite">
+          <div class="reading"><strong id="bpm"></strong> BPM</div>
+          <div class="details"><span id="confidence"></span><span id="marking"></span></div>
+        </div>
+        <div class="track">
+          <h2 id="title"></h2>
+          <div class="details"><span id="source"></span><time id="duration"></time></div>
+          <div id="multipliers" role="group" aria-label="速度倍率">
+            <button data-rate="0.5">÷2 半速</button><button data-rate="1">1× 原速</button><button data-rate="2">×2 倍速</button>
+          </div>
+        </div>
+      </div>
+      <div class="candidates"><span class="label">候选速度</span><div id="peaks"></div></div>
+      <canvas id="waveform-canvas" role="slider" aria-label="播放进度" aria-valuemin="0" tabindex="0"></canvas>
+      <audio id="audio" preload="metadata"></audio>
+      <div class="controls">
+        <button id="play-btn"><svg><use href="#play"/></svg><span>播放</span></button>
+        <span id="position"></span>
+        <button id="metro" aria-pressed="false"><i></i>节拍器核对</button>
+        <div class="nudge" role="group" aria-label="节拍偏移">
+          <button id="earlier" aria-label="节拍提前 20 毫秒">−20ms</button>
+          <output id="offset">0ms</output>
+          <button id="later" aria-label="节拍延后 20 毫秒">+20ms</button>
+          <button id="align" aria-label="重置节拍偏移" title="重置节拍偏移"><svg><use href="#reset"/></svg></button>
+        </div>
+      </div>
+    </section>
+    <section id="history" aria-label="最近检测" hidden>
+      <h2 class="label">最近检测</h2><div id="recent"></div>
+    </section>
+  </main>
+</body>
+</html>
