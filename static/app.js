@@ -649,9 +649,9 @@ mute.onclick = () => {
   mute.title = muted ? '恢复原声' : '原声静音';
 };
 for (const slider of $('mixer-controls').querySelectorAll('input')) {
-  const key = 'TempoPulse.' + slider.id;
+  const key = 'OTALAB.' + slider.id;
   try {
-    slider.value = localStorage.getItem(key) ?? slider.value;
+    slider.value = localStorage.getItem(key) ?? localStorage.getItem('TempoPulse.' + slider.id) ?? slider.value;
   } catch { /* Storage may be blocked in private browsing. */ }
   slider.oninput = () => {
     if (slider.id === 'media-volume') {

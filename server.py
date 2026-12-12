@@ -1,4 +1,4 @@
-"""TempoPulse loopback HTTP server."""
+"""OTALAB loopback HTTP server."""
 
 import argparse
 import atexit
@@ -218,7 +218,7 @@ class Handler(BaseHTTPRequestHandler):
             payload = (LIBRARY.export_csv() if fmt == "csv" else LIBRARY.export_json()).encode()
             mime = "text/csv" if fmt == "csv" else "application/json"
             self._headers(200, mime + "; charset=utf-8", len(payload),
-                          **{"Content-Disposition": f'attachment; filename="tempopulse-library.{fmt}"'})
+                          **{"Content-Disposition": f'attachment; filename="otalab-library.{fmt}"'})
             return self.wfile.write(payload)
         fields = ("label", "start_time", "end_time", "start_bar", "end_bar", "note")
         sections = re.fullmatch(r"/api/library/([0-9]+)/bookmarks", path)
@@ -467,7 +467,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="TempoPulse 本地 BPM 测速台")
+    parser = argparse.ArgumentParser(description="OTALAB 本地节拍与练舞实验室")
     parser.add_argument("--host", default="127.0.0.1", choices=["127.0.0.1"])
     parser.add_argument("--port", default=8765, type=int)
     parser.add_argument("--open", action="store_true")
@@ -475,7 +475,7 @@ def main():
     cleanup_stale_temp_dirs()
     with ThreadingHTTPServer((args.host, args.port), Handler) as server:
         url = f"http://{args.host}:{server.server_port}/"
-        print(f"TempoPulse  {url}", flush=True)
+        print(f"OTALAB  {url}", flush=True)
         if args.open:
             webbrowser.open(url)
         try:

@@ -1,4 +1,4 @@
-"""TempoPulse command-line interface."""
+"""OTALAB command-line interface."""
 import argparse
 from contextlib import closing, nullcontext, redirect_stdout
 import json
@@ -52,7 +52,7 @@ def _parser():
     common = Parser(add_help=False, argument_default=argparse.SUPPRESS)
     common.add_argument("--db", type=Path)
     common.add_argument("--pretty", action="store_true")
-    root = Parser(prog="tempopulse", parents=[common], allow_abbrev=False)
+    root = Parser(prog="otalab", parents=[common], allow_abbrev=False)
     commands = root.add_subparsers(dest="command", required=True)
 
     def command(group, name):
@@ -252,7 +252,7 @@ def _schema(root):
                  playlist_item=dict(url="str", title="str", duration="number|null", canonical_url="str",
                                     already_in_library="bool", record_id="int|null", bpm="number|null"),
                  error=dict(ok=False, error="str", error_type="str", exit_code="int"))
-    return dict(ok=True, name="tempopulse", version="1.0", exit_codes=EXIT_CODES,
+    return dict(ok=True, name="otalab", version="1.0", exit_codes=EXIT_CODES,
                 global_options={"--db": str(library.DEFAULT_DB), "--pretty": False},
                 commands=commands, types=types, capabilities=capabilities)
 

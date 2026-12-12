@@ -42,17 +42,25 @@ button:enabled:hover { background: var(--surface-subtle); }
 button:enabled:active { transform: scale(.985); }
 button:disabled, input:disabled { cursor: wait; opacity: .58; }
 :focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
-.brand, .mark, #health, [role="tablist"], .url-row, #dropzone, #tap-panel, #error,
+.brand, #health, [role="tablist"], .url-row, #dropzone, #tap-panel, #error,
 .details, .candidates, #peaks, .controls, .nudge, #recent { display: flex; align-items: center; }
 header { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; margin: 0 2px 24px; }
-.mark {
-  width: 36px; height: 36px; justify-content: center; flex: none; gap: 2px;
-  border-radius: 10px; background: var(--accent); box-shadow: inset 0 -2px #0001;
+.brand { gap: 11px; user-select: none; white-space: nowrap; }
+.brand-mark {
+  width: 40px; height: 40px; stroke: none; border-radius: 22.5%;
+  box-shadow: 0 2px 6px #18171526, inset 0 1px 0 #ffffff1a;
 }
-.mark i { width: 3px; height: 4px; background: white; border-radius: 3px; }
-.mark i:nth-child(even) { height: 13px; }
-.mark i:nth-child(3) { height: 22px; }
-h1 { font-size: 20px; font-weight: 700; letter-spacing: -.02em; white-space: nowrap; }
+.brand-orbit { transform-origin: 20px 20px; }
+@media (prefers-reduced-motion: no-preference) {
+  .brand-orbit { transition: transform .32s ease-out; }
+  .brand-led { transition: filter .2s ease-out; }
+  .brand:hover .brand-orbit { transform: rotate(15deg); }
+  .brand:hover .brand-led { filter: brightness(1.2); }
+}
+.brand-text { display: grid; gap: 3px; }
+.brand-text h1 { font-size: 19px; font-weight: 800; letter-spacing: -0.04em; line-height: 1.05; }
+.wordmark-lab { margin-left: .09em; font-family: var(--font-mono); letter-spacing: .04em; color: var(--accent); }
+.brand-sub { font: 9.5px/1.1 var(--font-mono); letter-spacing: 0.16em; color: var(--ink-muted); }
 #health {
   margin-left: auto; gap: 7px; padding: 6px 12px; background: var(--surface-subtle); border-radius: 24px;
   color: var(--ink-secondary); font-size: 12px; font-weight: 600;
@@ -242,7 +250,7 @@ canvas { display: block; width: 100%; height: 124px; border-radius: var(--radius
 @media (max-width: 640px) {
   main { width: calc(100% - 32px); margin-top: 24px; }
   header { gap: 8px; margin: 0 0 16px; }
-  .mark { width: 32px; height: 32px; }
+  .brand-mark { width: 34px; height: 34px; }
   #health { font-size: 11px; padding: 5px 8px; }
   .input-panel { padding: 0 16px; }
   [role="tablist"] { justify-content: space-between; gap: 4px; }
@@ -290,6 +298,10 @@ canvas { display: block; width: 100%; height: 124px; border-radius: var(--radius
 @media (max-width: 480px) {
   .input-panel [role="tab"] svg { display: none; }
 }
+@media (max-width: 430px) {
+  .brand-sub { display: none; }
+  #health::before { display: none; }
+}
 @media (max-width: 370px) {
   #health { max-width: 116px; }
   .input-panel [role="tab"] { font-size: 11px; }
@@ -303,7 +315,6 @@ canvas { display: block; width: 100%; height: 124px; border-radius: var(--radius
 }
 
 main.expanded { max-width: 1080px; }
-.brand { gap: 10px; }
 #views { gap: 2px; background: #EAE6DC; border: 1px solid var(--border); padding: 3px; border-radius: 12px; }
 #views button { padding: 0 16px; height: 34px; border-radius: 8px; color: var(--ink-secondary); }
 #views button[aria-selected="true"] { background: white; color: var(--ink); box-shadow: 0 1px 3px #18171518; }
@@ -447,9 +458,6 @@ select { height: 36px; cursor: pointer; }
   #rules { margin-top: 10px; padding-top: 10px; }
 }
 @media (max-width: 720px) {
-  header { grid-template-columns: auto 1fr; row-gap: 14px; }
-  #views { grid-column: 1 / -1; grid-row: 2; }
-  #views button { flex: 1; }
   #health { text-align: center; }
   .toolbar, .track-row, #batch { padding: 14px; }
   .tools { gap: 6px; }
@@ -465,6 +473,12 @@ select { height: 36px; cursor: pointer; }
   #batch input { flex: 1; }
   #metadata { gap: 6px; }
   #result-tags { display: contents; }
+}
+@media (max-width: 540px) {
+  header { grid-template-columns: max-content max-content 1fr; gap: 6px; }
+  #views button { padding-inline: 5px; font-size: 12px; gap: 3px; }
+  #library-count { padding-inline: 4px; }
+  #health { gap: 4px; padding: 4px 6px; line-height: 1.3; text-wrap: balance; overflow-wrap: anywhere; }
 }
 @media (prefers-reduced-motion: reduce) {
   main { transition: none; }

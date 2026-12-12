@@ -1,4 +1,4 @@
-# TempoPulse · BPM 测速台
+# OTALAB
 
 在项目目录运行 `./start.sh --open`，或运行 `./start.sh` 后访问 <http://127.0.0.1:8765/>。用 `./start.sh --port 9000` 更换端口。服务只监听 `127.0.0.1`，按 Ctrl+C 退出。
 
@@ -53,30 +53,30 @@
 
 ## Agent CLI
 
-`./tempopulse` 直接调用本地模块，无需启动服务。默认向 stdout 输出单个紧凑的 UTF-8 JSON，`--pretty` 可缩进显示。用 `--db 路径` 切换曲库（默认 `data/library.db`）。两个全局选项可放在子命令前或后。
+`./otalab` 直接调用本地模块，无需启动服务。原命令 `./tempopulse` 仍可使用。默认向 stdout 输出单个紧凑的 UTF-8 JSON，`--pretty` 可缩进显示。用 `--db 路径` 切换曲库（默认 `data/library.db`）。两个全局选项可放在子命令前或后。
 
 ```bash
-./tempopulse schema --pretty
-./tempopulse health
-./tempopulse analyze "song.wav" --backend dsp --max-seconds 60 --no-save
-./tempopulse analyze "https://example.org/song.mp3" --title "艺人 - 歌名"
-./tempopulse enrich --title "【=LOVE 8周年】夏祭り恋慕う" --url "https://www.bilibili.com/video/BV1Y3QMBBE5x/" --bpm 160
-./tempopulse batch-analyze song.wav --file targets.txt --backend dsp
-./tempopulse import-playlist "https://www.youtube.com/playlist?list=PLAYLIST_ID" --dry-run
-./tempopulse import-playlist "https://www.youtube.com/playlist?list=PLAYLIST_ID" --limit 30 --backend dsp --format json
-./tempopulse markers 1 --format csv --fps 25 --output beats.csv
-./tempopulse markers 1 --format edl --fps 29.97 --downbeats-only --output bars.edl
-printf '%s\n' a.wav b.wav | ./tempopulse batch-analyze --stdin --format json --no-save
-./tempopulse library list -q Live --bpm-min 130 --sort bpm_desc --limit 10 --format table
-./tempopulse library get 1
-./tempopulse bookmark add 1 --label 副歌 --start 41 --end 46 --start-bar 16 --end-bar 19 --note 右手先起拍
-./tempopulse bookmark list 1
-./tempopulse bookmark delete 3
-./tempopulse library update 1 --bpm 165 --add-tag Live --remove-tag MV
-./tempopulse library export --format csv --output tracks.csv
-./tempopulse alias set イコラブ '=LOVE'
-./tempopulse alias list
-./tempopulse alias reapply
+./otalab schema --pretty
+./otalab health
+./otalab analyze "song.wav" --backend dsp --max-seconds 60 --no-save
+./otalab analyze "https://example.org/song.mp3" --title "艺人 - 歌名"
+./otalab enrich --title "【=LOVE 8周年】夏祭り恋慕う" --url "https://www.bilibili.com/video/BV1Y3QMBBE5x/" --bpm 160
+./otalab batch-analyze song.wav --file targets.txt --backend dsp
+./otalab import-playlist "https://www.youtube.com/playlist?list=PLAYLIST_ID" --dry-run
+./otalab import-playlist "https://www.youtube.com/playlist?list=PLAYLIST_ID" --limit 30 --backend dsp --format json
+./otalab markers 1 --format csv --fps 25 --output beats.csv
+./otalab markers 1 --format edl --fps 29.97 --downbeats-only --output bars.edl
+printf '%s\n' a.wav b.wav | ./otalab batch-analyze --stdin --format json --no-save
+./otalab library list -q Live --bpm-min 130 --sort bpm_desc --limit 10 --format table
+./otalab library get 1
+./otalab bookmark add 1 --label 副歌 --start 41 --end 46 --start-bar 16 --end-bar 19 --note 右手先起拍
+./otalab bookmark list 1
+./otalab bookmark delete 3
+./otalab library update 1 --bpm 165 --add-tag Live --remove-tag MV
+./otalab library export --format csv --output tracks.csv
+./otalab alias set イコラブ '=LOVE'
+./otalab alias list
+./otalab alias reapply
 ```
 
 - `schema` 列出参数、默认值、输出结构和可用依赖。分析默认使用 `auto` 并保存。省略 `--max-seconds` 时分析整曲（默认保护上限 1800 秒），传入正数可指定分析时长。结果含 `beat_count` 和 `downbeat_count`，按需加 `--include-waveform` 或 `--include-beats`。离线分类 `enrich` 和分析的 `--no-save` 仅读取已有别名，不建库、不写库。

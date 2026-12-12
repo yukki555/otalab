@@ -728,7 +728,7 @@ def test_library_api(api, url, monkeypatch):
     assert data["items"][0]["title"] == "New" and len(data["aliases"]) == 1
     assert api("/api/library?bpm_max=160")[1]["items"] == []
     status, csv_data, headers = api("/api/library/export?format=csv")
-    assert status == 200 and "tempopulse-library.csv" in headers["Content-Disposition"]
+    assert status == 200 and "otalab-library.csv" in headers["Content-Disposition"]
     assert csv_data.decode().startswith("\ufeffid,title,artist,bpm,detected_bpm,confidence,tags,canonical_url,")
     assert api("/api/library/export?format=json")[1] == data["items"]
     assert api("/api/aliases/" + quote(alias["alias"]), method="DELETE")[1] == {"aliases": []}
@@ -753,7 +753,7 @@ def test_cli_schema_health(folder, capsys, monkeypatch):
     db = folder / "data/library.db"
     monkeypatch.setattr(cli.library, "DEFAULT_DB", db)
     schema = cli_json(capsys, "schema")
-    assert schema["ok"] and schema["name"] == "tempopulse" and schema["version"]
+    assert schema["ok"] and schema["name"] == "otalab" and schema["version"]
     assert schema["exit_codes"]["4"] == "audio_analysis_error"
     assert schema["commands"]["analyze"]["arguments"]["--save"]["default"] is True
     assert "beat_count" in schema["commands"]["analyze"]["output"]
@@ -923,9 +923,12 @@ def test_cli_errors(folder, capsys):
 
 
 def test_cli_wrapper(folder):
+    alias = subprocess.run([ROOT / "tempopulse", "schema"], cwd=folder, capture_output=True,
+                           encoding="utf-8", check=True, timeout=20)
+    assert json.loads(alias.stdout)["name"] == "otalab"
     wav = folder / "本地 曲.wav"
     wav.write_bytes(AUDIO)
-    command = [ROOT / "tempopulse", "--db", "library.db"]
+    command = [ROOT / "otalab", "--db", "library.db"]
     run = subprocess.run([*command, "batch-analyze", "--stdin", "--backend", "dsp"], cwd=folder,
                          input=wav.name + "\n", capture_output=True, encoding="utf-8", timeout=20)
     assert run.returncode == 0 and not run.stderr
