@@ -78,7 +78,7 @@ class TagEnricher:
 _NOISE = re.compile(
     r"\d+周年|周年纪念|周年|演唱会|音乐节|巡演|公演|武道馆|高清|纯享|完整版|官方|中字|熟肉|中日字幕|现场|最强金曲|"
     r"(?<![a-z0-9])(?:tokyo idol festival|music video|\d+(?:st|nd|rd|th)|anniversary|"
-    r"live|mv|pv|official|4k|60fps|1080p|tif|festival|concert|stage|20\d{2})(?![a-z0-9])", re.I)
+    r"live|mv|pv|official|4kbd|4k|bd|60fps|1080p|p\d+|tif|festival|concert|stage|20\d{2})(?![a-z0-9])", re.I)
 _SEGMENTS = re.compile(r"【([^】]*)】|\[([^\]]*)\]")
 _STYLES = {
     "Live": r"live|现场|演唱会|音乐节|tif|festival|周年|巡演|concert|stage|武道馆|公演",
@@ -104,6 +104,13 @@ def _artist(title, meta_artist, aliases):
         match = re.match(pattern, plain)
         if match and not re.fullmatch(r"[\d年月日./: -]+", match[1]):
             return match[1].strip()
+    pipe_parts = [part.strip() for part in re.split(r"[｜|]", plain) if part.strip()]
+    if len(pipe_parts) >= 2:
+        for part in reversed(pipe_parts):
+            if _NOISE.search(part):
+                candidate = " ".join(_NOISE.sub(" ", part).split()).strip(" -–—·|/【】()（）:：")
+                if candidate and not re.fullmatch(r"[\d./ -]+", candidate):
+                    return candidate
     return meta_artist.strip() or UNCATEGORIZED
 
 

@@ -502,6 +502,7 @@ def test_local_rules():
     assert enrich("【TIF 2024】 【=LOVE 8周年】 最强金曲") == ("=LOVE", ["Live", "B站", "160+ 疾走"])
     assert enrich("[4K 60FPS] YOASOBI「アイドル」 Official Music Video")[0] == "YOASOBI"
     assert enrich("周杰伦 - 晴天 (Live版)")[0] == "周杰伦"
+    assert enrich("这片天空因你打响了心动｜この空がトリガー｜=LOVE 6th 4KBD中字 p01 6th 4KBD")[0] == "=LOVE"
     assert enrich("2024-03-02 - 节目", meta_artist="Group", aliases={"GROUP": "A"})[0] == "A"
     assert enrich("【其他】 group A - song", aliases={"Group": "B", "Group A": "C"})[0] == "C"
     assert enrich("【其他】 group - song", aliases={"Group": "B", "B": "C"})[0] == "B"
